@@ -27,6 +27,13 @@ def _none_to_list(value: Any) -> Any:
     return [] if value is None else value
 
 
+# A value is either one number or one number per month (keys 1..12), like daytax/nighttax in
+# ElectricalPriceCalc.
+MonthValue = Union[float, Dict[int, float]]
+
+_ALL_MONTHS = frozenset(range(1, 13))
+
+
 class ElectricalManagementConfig(BaseModel):
     """ Validated view of the top-level apps.yaml arguments read by ElectricalUsage.
 
@@ -49,7 +56,7 @@ class ElectricalManagementConfig(BaseModel):
     power_production: str | None = None
     accumulated_production_current_hour: str | None = None
 
-    max_kwh_goal: float = 15
+    max_kwh_goal: MonthValue = 15
     buffer: float = 0.4
     options: List[str] = Field(default_factory=list)
     automate: Union[bool, str] = True
@@ -76,6 +83,22 @@ class ElectricalManagementConfig(BaseModel):
             return [value]
         return value
 
+    @field_validator('max_kwh_goal')
+    @classmethod
+    def _goal_for_every_month(cls, value: MonthValue) -> MonthValue:
+        if isinstance(value, dict):
+            missing = sorted(_ALL_MONTHS - set(value))
+            if missing:
+                raise ValueError(f"missing month keys {missing}; a max_kwh_goal dict must cover months 1..12")
+            bad = sorted(month for month, goal in value.items() if goal <= 0)
+            if bad:
+                raise ValueError(f"max_kwh_goal must be above 0, check months {bad}")
+        return value
+
+    def goal_for_month(self, month: int) -> float:
+        """ The configured hourly kWh goal for a month (1..12). """
+        return self.max_kwh_goal[month] if isinstance(self.max_kwh_goal, dict) else self.max_kwh_goal
+
     @field_validator('options', 'tesla', 'audi', 'cars', 'easee', 'climate', 'climate_commander', 'heater_switches', mode='before')
     @classmethod
     def _empty_list_when_missing(cls, value: Any) -> Any:
@@ -91,6 +114,14 @@ class MaxUsage(BaseModel):
     max_kwh_usage_pr_hour: float = 0
     topUsage: List[float] = Field(default_factory=lambda: [0, 0, 0])
     calculated_difference_on_idle: float = 1.1
+    # Month (1..12) the stored max_kwh_usage_pr_hour and topUsage belong to; 0 = not saved yet
+    # (a file from before 1.0.6, it is then taken to belong to the current month).
+    month: int = 0
+
+    @field_validator('month', mode='before')
+    @classmethod
+    def _no_month_when_null(cls, value: Any) -> Any:
+        return 0 if value is None else value
 
 class HighConsumptionHour(BaseModel):
     high_consumption_hours: conlist(

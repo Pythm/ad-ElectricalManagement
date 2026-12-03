@@ -19,6 +19,7 @@ The purpose of this Appdaemon app is to help reduce your electricity bill by:
 
 Nothing to do in the configuration. Things that behave differently:
 
+- **`max_kwh_goal` can be set per month** (optional): a number as before, or a dict with all months 1-12, like `daytax` and `nighttax` in ElectricalPriceCalc. The stored cap (`max_kwh_usage_pr_hour` and the top three hours in the JSON file) now belongs to a month, which is saved in the file as `month`, and it goes back to that month's goal on the first run in a new month. Before, this happened only if the app ran at exactly 00:00 on the 1st; with AppDaemon stopped then, last month's cap stayed all month. A file from an earlier version keeps its cap and is taken to belong to the current month. A changed goal in `apps.yaml` is used from the next reset, not at once.
 - **A guest car that charges again after the Easee reported `completed` is planned again.** Some cars (a BMW i3, for example) report "Finished" when a door is opened and charge again when it is closed. The Easee then goes `completed`, `charging`, and the app paused it, because completion had removed the guest from the charge queue. Now a guest that charges again within `guest_resume_minutes` (default 60, `0` = never, optional on the `easee` entry) of `completed` is planned again with the kWh answered (or the last answer) minus the session energy, but at least 10 kWh. It charges in its window or below the charge price; otherwise the Easee is paused as before, so the pre-heat block stays. Charging again later than that is taken as a full car and is not planned again. Unplugging and plugging in always plans a new session. The charge queue notification can be sent again for the new plan.
 - **Without tomorrow's prices, a low price is charging time from 06:00 to 15:00** (it was 09:00 to 14:00), the same times ElectricalPriceCalc gives no window. A car plugged in at 07:00 or 14:30 with no plan used to wait for tomorrow's prices; it now charges when the price is at or below the limit found from today's prices.
 
@@ -262,6 +263,24 @@ Set a maximum kWh limit using `max_kwh_goal` and define a `buffer`. Buffer size 
   accumulated_consumption_current_hour: sensor.accumulated_consumption_current_hour_home
   max_kwh_goal: 15
   buffer: 0.4
+```
+
+If your grid tariff steps differ through the year, give `max_kwh_goal` one value per month instead of one number. All months 1-12 are required, and the cap goes back to the goal of the new month on the first run of each month:
+
+```yaml
+  max_kwh_goal:
+    1: 15
+    2: 15
+    3: 15
+    4: 10
+    5: 10
+    6: 10
+    7: 10
+    8: 10
+    9: 10
+    10: 10
+    11: 15
+    12: 15
 ```
 
 ### 🏖️ Setting Vacation Mode

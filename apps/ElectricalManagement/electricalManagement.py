@@ -431,7 +431,6 @@ class ElectricalUsage(ad.ADBase):
 
         # +0.01 epsilon: keeps "x < max - buffer" strict when sensors report exactly the limit.
         self.buffer = self.cfg.buffer + 0.01
-        self.max_kwh_goal = self.cfg.max_kwh_goal
 
         # Variables for different calculations
         self.accumulated_unavailable:int = 0
@@ -548,8 +547,15 @@ class ElectricalUsage(ad.ADBase):
             log = lambda message, level: self.ADapi.log(message, level = level)
         )
 
-        if self._persistence.max_usage.max_kwh_usage_pr_hour == 0:
-            self._persistence.max_usage.max_kwh_usage_pr_hour = self.max_kwh_goal
+        this_month = self.ADapi.datetime(aware = True).month
+        usage = self._persistence.max_usage
+        if usage.max_kwh_usage_pr_hour == 0:
+            usage.max_kwh_usage_pr_hour = self.cfg.goal_for_month(this_month)
+            usage.month = this_month
+        elif usage.month == 0:
+            usage.month = this_month    # saved before the month was stored: keep the cap
+        elif usage.month != this_month:
+            self._start_new_month(this_month)   # AppDaemon was stopped over a month change
 
     def _build_scheduler(self):
         # chargingQueue and available_watt are handed over BY REFERENCE: the scheduler and this
@@ -1664,6 +1670,17 @@ class ElectricalUsage(ad.ADBase):
             except Exception as e:
                 self.ADapi.log(f"{charger.charger} could not check for a missing car link: {e}", level = 'ERROR')
 
+    def _start_new_month(self, month: int) -> None:
+        """ Back to the configured max kWh goal of `month` and empty top-3 hours. """
+
+        usage = self._persistence.max_usage
+        goal = self.cfg.goal_for_month(month)
+        self.ADapi.log(f"New month: max kWh usage during one hour is {goal} (was {usage.max_kwh_usage_pr_hour}).", level = 'INFO')
+        usage.max_kwh_usage_pr_hour = goal
+        usage.topUsage = [0, 0, 0]
+        usage.month = month
+        self._save_persistence()
+
     def checkElectricalUsage(self, kwargs) -> None:
         """ Calculate and ajust consumption to stay within kWh limit.
             Start and stops charging when time to charge """
@@ -1672,10 +1689,9 @@ class ElectricalUsage(ad.ADBase):
 
         now = self.ADapi.datetime(aware = True)
         minute = now.minute
-        # Monthly reset of the learned max kWh/h and top-3 hours (open question with owner: keep as is).
-        if now.day == 1 and now.hour == 0 and minute == 0:
-            self._persistence.max_usage.max_kwh_usage_pr_hour = self.max_kwh_goal
-            self._persistence.max_usage.topUsage = [0, 0, 0]
+        # Monthly reset of the learned max kWh/h and top-3 hours, on the first run of a new month.
+        if self._persistence.max_usage.month != now.month:
+            self._start_new_month(now.month)
             return
 
         self._get_current_consumption()

@@ -63,7 +63,7 @@ The top-level keys are validated by `ElectricalManagementConfig` in `pydantic_mo
 | `power_consumption` | entity | none | House power in W. Without this key or the next key: no kWh cap, the queue is checked every 10 min. Both are needed for the cap. |
 | `accumulated_consumption_current_hour` | entity | none | kWh this hour, resets to 0 every hour. |
 | `power_production`, `accumulated_production_current_hour` | entity | none | Solar (untested with real data). |
-| `max_kwh_goal` | float | 15 | Hourly cap in kWh. The cap in use is stored in the JSON and rises by 5 when the average of the top 3 hours exceeds it. |
+| `max_kwh_goal` | float or dict 1..12 | 15 | Hourly cap in kWh, one number or one per month (a dict must cover all 12 months, values above 0). The cap in use is stored in the JSON with its month and rises by 5 when the average of the top 3 hours exceeds it. |
 | `buffer` | float | 0.4 | kWh kept free under the cap. |
 | `options` | list | `[]` | `notify_overconsumption`, `notify_overconsumption_also_when_away`, `pause_charging`. Others: WARNING. |
 | `automate` | bool or entity | `true` | Default `automate` for every heater entry. |
@@ -142,7 +142,7 @@ Tesla and Easee chargers: `guest`, `min_ampere`, `maxChargerAmpere`, `volts` and
 - **Before anything that acts alone:** charging control per car, heater and switch control, `automate`, `pause_charging`, `vacation_keep_off`, and the fire alarm turn-off (any app that fires `MODE_CHANGE` `fire` makes this app switch off heaters and stop cars).
 - **Vacation:** which `input_boolean`, whether a heater or switch may be off on vacation (`vacation_keep_off`; for CC devices in the CC app).
 - **The price app name** in the user's `apps.yaml` for `electricalPriceApp` and `dependencies`.
-- **The hourly cap:** `max_kwh_goal` from the user's grid tariff step, never the default 15 unasked.
+- **The hourly cap:** `max_kwh_goal` from the user's grid tariff step, never the default 15 unasked. Ask whether the step differs per month (then use the month dict).
 
 ## Check an existing config (old or faulty keys)
 
@@ -184,7 +184,7 @@ Read the user's block before changing anything, and report:
 - Easee in `ready_to_charge`: 10 resume commands one minute apart, then one every 10 minutes with one WARNING and notification.
 - An Easee reporting `charging` with no car linked is paused within a minute (one WARNING log line marked `###`, no notification, at most 5 pause commands one minute apart). A car is not linked on `charging`, only in `awaiting_start` (a Tesla on `NoPower`, a `cars:` car or an Audi on its plug sensor), so a car already charging is paused first and then linked. A guest session counts as a linked car, and `unavailable` never pauses. Charging from outside the app with no linked car is not supported, and there is no option for it: the guest switch is the way to charge an unknown car.
 - Heaters are never reduced before minute 3 of the hour. Priority 1 and 2 cars keep charging after the price rises.
-- The stored cap rises by 5 kWh when the top 3 hours exceed it, and it (with the top hours) goes back to `max_kwh_goal` on the 1st of each month.
+- The stored cap rises by 5 kWh when the top 3 hours exceed it, and it (with the top hours) goes back to `max_kwh_goal` (that month's value when it is a dict) on the first run of each new month, also when AppDaemon was stopped over midnight. A changed `max_kwh_goal` in YAML is used from the next reset, not at once.
 - `climate:` setpoints changed by hand are overwritten at the next run.
 - Alert and monitoring apps may be meant to fire on `unavailable` / `unknown`: do not filter without asking.
 
