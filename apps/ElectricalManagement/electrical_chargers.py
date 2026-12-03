@@ -263,7 +263,6 @@ class Charger:
             self._link_rounds += 1
             self._link_check_attempts = 0
             for car in contenders:
-                self.ADapi.log(f"{self.charger}: refreshing {car.carName} for link, round {self._link_rounds}/{self.link_max_rounds}, asleep {car.asleep()}, car's own link: {getattr(car.connected_charger, 'charger', None)}")
                 car.refresh_for_link()
 
         waiting = [
@@ -1700,7 +1699,8 @@ class Easee(Charger):
                 f"{no_plug_text} Use the guest switch for a car the app does not know.",
                 level = 'WARNING'
             )
-        self.ADapi.log(f"{self.charger}: pause because no car is linked, try {self._unlinked_pauses}/{EASEE_UNLINKED_PAUSE_TRIES}")
+        if self._unlinked_pauses > 1:   # try 1 is the WARNING above
+            self.ADapi.log(f"{self.charger}: pause because no car is linked, try {self._unlinked_pauses}/{EASEE_UNLINKED_PAUSE_TRIES}")
         self._arm_unlinked_pause_check()
         self._send_stop_command()
 
