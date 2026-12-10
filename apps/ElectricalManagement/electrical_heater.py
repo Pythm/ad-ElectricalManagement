@@ -465,7 +465,6 @@ class Heater:
             If there is no consumption it will cancel the timer. """
 
         if not self.heater_data.validConsumptionSensor:
-            self.ADapi.log(f"Consumption sensor for {self.heater} not Valid. Should not see this anymore...")
             if cancel_timer_handler(ADapi = self.ADapi, handler = self.checkConsumption_handler, name = self.heater):
                self.checkConsumption_handler = None
             return

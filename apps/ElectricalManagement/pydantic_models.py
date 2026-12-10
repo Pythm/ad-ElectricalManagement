@@ -269,6 +269,7 @@ class CarOptions(BaseModel):
         electricalManagement.py. The defaults there depend on the car type. """
     wake_when_stale: bool = True
     unlink_grace_minutes: float = Field(default = 0, allow_inf_nan = False)
+    refresh_when_due_minutes: float = Field(default = 10, allow_inf_nan = False)
 
 class ChargingQueueItem(BaseModel):
     vehicle_id: str

@@ -41,11 +41,17 @@ class Registry:
         return self._chargers.get(charger_id)
 
     @staticmethod
-    def _log_link(car: "Car", message: str) -> None:
-        """ Debug line for a link change, so power.log shows which car sits on which charger. """
+    def _log_link(car: "Car", message: str, startup: bool = False) -> None:
+        """ Log line for a link change, so power.log shows which car sits on which charger.
+            startup: the link restored when the app starts. It keeps its plain line; the lines for
+            link changes while the app runs are temporary. """
         api = getattr(car, "ADapi", None)
-        if api is not None:
+        if api is None:
+            return
+        if startup:
             api.log(message)
+            return
+        api.log(message) ###
 
     @classmethod
     def set_onboard_link(cls, car: "Car", charger: "Charger") -> None:
@@ -56,10 +62,10 @@ class Registry:
         car.onboard_charger = charger
 
     @classmethod
-    def set_link(cls, car: "Car", charger: "Charger") -> None:
+    def set_link(cls, car: "Car", charger: "Charger", startup: bool = False) -> None:
         """
         Link a car and a charger both in memory and in the persistent
-        data structures. Links are kept 1:1:
+        data structures. ``startup`` only selects the log line (see ``_log_link``). Links are kept 1:1:
 
         * the charger's previous car (if another car was linked to this charger) is detached:
           its ``connected_charger`` and persisted ``connected_charger_id`` are cleared.
@@ -95,7 +101,7 @@ class Registry:
 
         if previous_charger is not charger:
             cls._log_link(car, f"Linked {getattr(car, 'carName', car)} to {getattr(charger, 'charger', charger)}"
-                               f" (was {getattr(previous_charger, 'charger', None)})")
+                               f" (was {getattr(previous_charger, 'charger', None)})", startup = startup)
 
         # In‑memory links
         car.connected_charger = charger

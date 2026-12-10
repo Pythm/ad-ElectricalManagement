@@ -44,7 +44,7 @@ from utils import (
 )
 from registry import Registry
 from scheduler import Scheduler
-from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES
+from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES, DEFAULT_REFRESH_WHEN_DUE_MINUTES
 from electrical_chargers import Charger, Tesla_charger, Audi_charger, Easee, Onboard_charger, DEFAULT_LINK_MAX_ROUNDS
 from electrical_heater import Heater, Climate, On_off_switch, ClimateCommanderHeater
 from guest import DEFAULT_GUEST_REMOVE_AFTER_MINUTES, DEFAULT_GUEST_RESUME_MINUTES
@@ -305,7 +305,7 @@ def set_validated(ADapi, block, key: str, value) -> bool:
 
 
 def car_option(ADapi, cfg: dict, car_name: str, key: str, default):
-    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`), checked against CarOptions.
+    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`, `refresh_when_due_minutes`), checked against CarOptions.
         A missing or empty key gives the default. A value that is not valid gives an ERROR naming the
         key, and the default is used: bool() read the string "false" as true, and float() of a
         non-number stopped the app at startup. """
@@ -733,6 +733,7 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, carName, 'wake_when_stale', True), # config only, see Car docstring
                 unlink_grace_minutes = car_option(self.ADapi, cfg, carName, 'unlink_grace_minutes', STALE_DATA_MINUTES),
+                refresh_when_due_minutes = car_option(self.ADapi, cfg, carName, 'refresh_when_due_minutes', DEFAULT_REFRESH_WHEN_DUE_MINUTES),
             )
             self.cars[tesla_car.vehicle_id] = tesla_car
             if tesla_car.vehicle_id == carName:
@@ -1023,9 +1024,9 @@ class ElectricalUsage(ad.ADBase):
             if car.car_data.connected_charger_id:
                 charger = self.registry.get_charger(car.car_data.connected_charger_id)
                 if charger is not None:
-                    Registry.set_link(car, charger)
+                    Registry.set_link(car, charger, startup = True)
             else:
-                self._connect_car_and_charger(car)
+                self._connect_car_and_charger(car, startup = True)
 
     # --------------------------------------------------------------------------- #
     # Setup heaters and switches
@@ -1403,8 +1404,9 @@ class ElectricalUsage(ad.ADBase):
                 self.available_Wh = NO_SENSOR_AVAILABLE_WH # Set a trick fixed value since sensors are missing.
                 runtime = get_next_runtime_aware(startTime = now, offset_seconds = 0, delta_in_seconds = QUEUE_RUNNER_INTERVAL)
                 self.ADapi.run_every(self.checkChargingQueue, runtime, QUEUE_RUNNER_INTERVAL)
-                # Without the sensors there is no per-minute runner, and an Easee is checked every minute.
-                if any(isinstance(charger, Easee) for charger in self.all_chargers()):
+                # Without the sensors there is no per-minute runner, and an Easee and a Tesla's own charger
+                # are checked every minute (Charger.check_unlinked).
+                if any(isinstance(charger, (Easee, Tesla_charger)) for charger in self.all_chargers()):
                     runtime = get_next_runtime_aware(startTime = now, offset_seconds = USAGE_RUNNER_OFFSET_SECONDS,
                                                      delta_in_seconds = USAGE_RUNNER_INTERVAL)
                     self.ADapi.run_every(self._check_unlinked_chargers, runtime, USAGE_RUNNER_INTERVAL)
@@ -1521,8 +1523,9 @@ class ElectricalUsage(ad.ADBase):
 
         return self.chargers.values()
 
-    def _connect_car_and_charger(self, car) -> None:
-        """ Finds charger that car is connected to """
+    def _connect_car_and_charger(self, car, startup:bool = False) -> None:
+        """ Finds charger that car is connected to. startup: called while the app starts; it only
+            selects the log line of the link (Registry._log_link). """
 
         if car.isConnected():
             ChargingState = car.getCarChargerState()
@@ -1536,14 +1539,14 @@ class ElectricalUsage(ad.ADBase):
 
             elif ChargingState != 'Disconnected':
                 if car.onboard_charger is not None:
-                    Registry.set_link(car, car.onboard_charger)
+                    Registry.set_link(car, car.onboard_charger, startup = startup)
                 else:
                     for charger in self.all_chargers():
                         if (
                             charger.connected_vehicle is None
                             and charger._guest_car == car
                         ):
-                            Registry.set_link(car, charger)
+                            Registry.set_link(car, charger, startup = startup)
 
     def _get_new_prices(self, kwargs) -> None:
         """ Fetches new prices and finds charge time.
@@ -1601,7 +1604,8 @@ class ElectricalUsage(ad.ADBase):
                                         available_Wh = self.available_Wh)
 
     def _check_unlinked_chargers(self, kwargs = None) -> None:
-        """ Every minute: chargers that can charge with no car linked check for that. """
+        """ Every minute: chargers that can charge with no car linked check for that, and a Tesla's own
+            charger links its car back and asks it for data when it is due with no charging state. """
 
         for charger in self.all_chargers():
             # One charger that fails must not stop the other chargers or the kWh check.
@@ -1986,8 +1990,11 @@ class ElectricalUsage(ad.ADBase):
                         not check_if_charging_time
                         or self.charging_scheduler.isChargingTime(vehicle_id = car.vehicle_id)
                     ):
-                        # Only wake (data update / WAKE_UP) when it is time to charge.
-                        car.wakeMeUp()
+                        # Only wake (data update / WAKE_UP) when it is time to charge, and at most once per
+                        # refresh interval: the link to the car's own charger is kept on NoPower, so this
+                        # branch can now run for as long as the car reports it.
+                        if car.due_refresh_allowed():
+                            car.wakeMeUp()
                     for charger in self.all_chargers():
                         if (
                             charger.connected_vehicle is None
@@ -2090,7 +2097,7 @@ class ElectricalUsage(ad.ADBase):
                     self.ADapi.log(
                         f"Accumulated kWh was unavailable. Estimated: {round(self.last_accumulated_kWh + (self.current_consumption/60000),2)}. "
                         f"Actual: {self.accumulated_kWh}. New error ratio: {self._persistence.max_usage.calculated_difference_on_idle}",
-                        level = 'INFO'
+                        level = 'DEBUG'
                     )
             elif self.accumulated_kWh < self.last_accumulated_kWh:
                 # Any downward step is treated as the hourly reset (open question with owner: keep as is).
@@ -2698,6 +2705,7 @@ class ElectricalUsage(ad.ADBase):
                 "If this is not expected try to increase buffer.",
                 level = 'WARNING'
             )
+            self._notify_max_kwh_raised(avg_top_usage)
         elif (
             avg_top_usage > self._persistence.max_usage.max_kwh_usage_pr_hour - self.buffer
             and consumption != 0
@@ -2705,9 +2713,29 @@ class ElectricalUsage(ad.ADBase):
             self.ADapi.log(
                 f"Consumption last hour: {round(consumption, 3)}. "
                 f"Avg top 3 hours: {round(avg_top_usage, 3)}",
-                level = 'INFO'
+                level = 'DEBUG'
             )
         self._save_persistence()
+
+    def _notify_max_kwh_raised(self, avg_top_usage:float) -> None:
+        """ The stored max kWh for one hour was raised by 5: one notification per raise, with the new max
+            and the average of the three highest hours that passed the old one. A notification that fails
+            must not stop the hourly reset or the kWh check. """
+
+        try:
+            self.notify_app.send_notification(
+                message = (
+                    f"The average of the three highest hours at {self.home_name} is now {round(avg_top_usage, 2)} kWh "
+                    f"and passed the max set. New max kWh usage during one hour is "
+                    f"{self._persistence.max_usage.max_kwh_usage_pr_hour} kWh."
+                ),
+                message_title = "⚡Max kWh usage raised",
+                message_recipient = self.recipients,
+                also_if_not_home = True,
+                data = {'tag': 'max_kwh_raised'}
+            )
+        except Exception as e:
+            self.ADapi.log(f"Could not send the notification about the raised max kWh usage: {e}", level = 'DEBUG')
 
     def checkHighUsage(self) -> None:
         """ Updates top three max kWh usage pr hour """
@@ -2742,6 +2770,7 @@ class ElectricalUsage(ad.ADBase):
                     "If this is not expected try to increase buffer.",
                     level = 'WARNING'
                 )
+                self._notify_max_kwh_raised(avg_top_usage)
 
     # Weather sensors
 

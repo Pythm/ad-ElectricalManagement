@@ -308,7 +308,7 @@ class Charger:
             return
         for car in self._link_contenders():
             if not car.data_updated_since(self._link_cycle_start):
-                self.ADapi.log(f"{self.charger}: {car.carName} has not reported since {self._link_cycle_start:%H:%M:%S} ({self._link_check_attempts})")
+                self.ADapi.log(f"{self.charger}: {car.carName} has not reported since {self._link_cycle_start:%H:%M:%S} ({self._link_check_attempts})") ###
                 car.forceAPIupdate()
         self.findCarConnectedToCharger()
 
@@ -498,13 +498,13 @@ class Charger:
                 self.setChargingAmps(charging_amp_set = self.getmaxChargingAmps())
 
     def noPowerDetected(self, entity, attribute, old, new, kwargs) -> None:
-        """ Reacts when chargecable is connected but no power is given.
-            This indicates that a smart connected charger has cut the power. """
+        """ The car reports 'NoPower' with the charge cable connected. The link to the car's own charger
+            is KEPT: a Tesla can report NoPower for one poll while it stands stopped on its own connector,
+            and unlinking then left it unmanaged until it reported again. A car that really was moved to a
+            smart charger is taken over by that charger: an own-charger link with 'NoPower' stays a
+            candidate there (_link_candidates, _link_contenders) and Registry.set_link moves it. """
 
-        connected_charger = getattr(self.connected_vehicle, "connected_charger", None)
-        if connected_charger is self:
-            self.ADapi.log(f"{self.charger}: NoPower while linked to {getattr(self.connected_vehicle, 'carName', None)}. Unlinking (noPowerDetected)")
-            Registry.unlink_by_charger(self)
+        self.ADapi.log(f"{self.charger}: NoPower sample (was {old}), car {getattr(self.connected_vehicle, 'carName', None)} linked to {getattr(getattr(self.connected_vehicle, 'connected_charger', None), 'charger', None)}. Link kept. Smart chargers (name, raw status, linked car): {[(c.charger, c._raw_status(), getattr(c.connected_vehicle, 'carName', None)) for c in self.manager.all_chargers() if hasattr(c, '_raw_status')]}") ###
 
     def ChargingStarted(self, entity, attribute, old, new, kwargs) -> None:
         """ Charger started charging. Check if controlling car and if chargetime has been set up """
@@ -812,7 +812,7 @@ class Charger:
         pass
 
     def check_unlinked(self) -> None:
-        """ Runs every minute from the core. Easee overrides this. """
+        """ Runs every minute from the core. Easee and Tesla_charger override this. """
         pass
 
 class Tesla_charger(Charger):
@@ -913,10 +913,28 @@ class Tesla_charger(Charger):
             state == 'Stopped' and
             car.connected_charger is None
         ):
-            self.ADapi.log(f"{self.charger}: linking {car.carName} on Stopped, car link {car.connected_charger}, charger link {getattr(self.connected_vehicle, 'carName', None)}, state {state}")
+            self.ADapi.log(f"{self.charger}: linking {car.carName} on Stopped, car link {car.connected_charger}, charger link {getattr(self.connected_vehicle, 'carName', None)}, state {state}") ###
             Registry.set_link(car, self)
 
         return state
+
+    def check_unlinked(self) -> None:
+        """ Runs every minute from the core.
+            Relink net: the car of this charger is linked back to it when it has no link at all, polling
+            is on, it is home with the cable in, and its own sensor reports 'Stopped', 'Charging' or
+            'Complete'. Cached state only: no command is sent and the car is not woken. 'NoPower', a
+            missing state and 'Disconnected' never link, and a car linked to another charger is left there.
+            Then the car checks whether it is due to charge without a charging state (Tesla_car.refresh_when_due). """
+
+        car = self._cars[0]
+        if (
+            car.connected_charger is None
+            and car._polling_of_data()
+            and car.isConnected()
+            and car.getCarChargerState() in ('Stopped', 'Charging', 'Complete')
+        ):
+            Registry.set_link(car, self)
+        car.refresh_when_due()
 
     def _apply_charging_amps(self, amps:int) -> None:
         self.charger_data.ampereCharging = amps
@@ -986,15 +1004,21 @@ class Tesla_charger(Charger):
             self.ADapi.log(f"{self.charger} Could not Stop Charging: {e}", level = 'WARNING')
 
     def _check_that_charging_started(self, kwargs) -> None:
+        """ 'NoPower' 60 s after a start command while the car is linked to this, its own, charger: the
+            car gets no power, so repeating the command can not start it. The 60 s start loop ENDS here
+            (no new timer, no more start commands) and the link is KEPT (see noPowerDetected). The queue
+            check starts the car again when it reports 'Stopped'. Every other state: the normal loop. """
+
         connected_charger = getattr(self.connected_vehicle, "connected_charger", None)
         if (
             self.getChargingState() == 'NoPower'
             and connected_charger is self
         ):
-            self.ADapi.log(f"{self.charger}: NoPower 60 s after start command. Unlinking {getattr(self.connected_vehicle, 'carName', None)}")
-            Registry.unlink_by_charger(self)
-        else:
-            super()._check_that_charging_started(kwargs)
+            if cancel_timer_handler(ADapi = self.ADapi, handler = self.checkCharging_handler, name = self.charger):
+                self.checkCharging_handler = None
+            self.ADapi.log(f"{self.charger}: NoPower 60 s after start command. Start loop stopped, {getattr(self.connected_vehicle, 'carName', None)} stays linked to {self.charger}") ###
+            return
+        super()._check_that_charging_started(kwargs)
 
     def setVolts(self):
         if self.connected_vehicle.isConnected():
@@ -1186,7 +1210,7 @@ class Easee(Charger):
 
         if not self._links_on_plug(car):
             return
-        self.ADapi.log(f"{self.charger}: {car.carName} linked. {self._plug_states_text(car)}", level = 'INFO')
+        self.ADapi.log(f"{self.charger}: {car.carName} linked. {self._plug_states_text(car)}", level = 'INFO') ###
         first_since_start = car.vehicle_id not in self._plug_linked_since_start
         self._plug_linked_since_start.add(car.vehicle_id)
         self._notified_car = car
@@ -1225,7 +1249,7 @@ class Easee(Charger):
     def _restore_session_kWh(self, car:Car, kWh:float) -> None:
         if not car.need_from_sensors():
             car.set_session_kWh(kWh, self)
-        self.ADapi.log(f"{self.charger}: {car.carName} linked at startup with {kWh} kWh in the charge queue. Not asking again.", level = 'INFO')
+        self.ADapi.log(f"{self.charger}: {car.carName} linked at startup with {kWh} kWh in the charge queue. Not asking again.", level = 'INFO') ###
 
     def _plug_states_text(self, car:Car) -> str:
         """ The raw readings behind a plug link, so a plug sensor that always reads 'on' shows in the log. """
@@ -1443,7 +1467,7 @@ class Easee(Charger):
                 self._CleanUpWhenChargingStopped()
                 if self.connected_vehicle is not guest:
                     car = self.connected_vehicle
-                    self.ADapi.log(f"{self.charger}: disconnected {minutes} min, {car.carName} state {car.getCarChargerState()}, queued {car.vehicle_id in [item.vehicle_id for item in self.charging_scheduler.chargingQueue]}")
+                    self.ADapi.log(f"{self.charger}: disconnected {minutes} min, {car.carName} state {car.getCarChargerState()}, queued {car.vehicle_id in [item.vehicle_id for item in self.charging_scheduler.chargingQueue]}") ###
                     # Stopped / Charging: the car was moved to its own charger and keeps its plan.
                     if self._car_state_for_disconnect_check(car) not in ('Stopped', 'Charging'):
                         car._handleChargeCompletion()
@@ -1458,7 +1482,8 @@ class Easee(Charger):
                 Registry.relink_to_onboard(self)
                 self.findCarConnectedToCharger()
             if guest is not None:
-                self.ADapi.log(f"{self.charger} was not disconnected {minutes} minutes later while charge guest is on")
+                self.ADapi.log(f"{self.charger} was not disconnected {minutes} minutes later while charge guest is on") ###
+                pass
         elif self.connected_vehicle is None: # New car connected.
             if guest is not None:
                 self.guest_manager.end_guest(reason = f"{self.charger} has no linked vehicle {minutes} minutes after disconnect")
@@ -1576,7 +1601,7 @@ class Easee(Charger):
         cancel_timer_handler(ADapi = self.ADapi, handler = self.checkCharging_handler, name = self.charger)
         if self.connected_vehicle is None:
             self.checkCharging_handler = None
-            self.ADapi.log(f"{self.charger}: resume loop ended, no car linked")
+            self.ADapi.log(f"{self.charger}: resume loop ended, no car linked") ###
             return
         state = self.getChargingState()
         if state != 'ready_to_charge':
@@ -1672,14 +1697,14 @@ class Easee(Charger):
         if self._unlinked_pause_handler is not None and self.ADapi.timer_running(self._unlinked_pause_handler):
             return
         if self.findCarConnectedToCharger() or self.connected_vehicle is not None:
-            self.ADapi.log(f"{self.charger}: charging with no link, found {getattr(self.connected_vehicle, 'carName', None)} instead of pausing")
+            self.ADapi.log(f"{self.charger}: charging with no link, found {getattr(self.connected_vehicle, 'carName', None)} instead of pausing") ###
             self._end_unlinked_episode(status)
             return
 
         if self._unlinked_pauses >= EASEE_UNLINKED_PAUSE_TRIES:
             if self._unlinked_pauses == EASEE_UNLINKED_PAUSE_TRIES:
                 self._unlinked_pauses += 1
-                self.ADapi.log(f"{self.charger}: still charging with no link after {EASEE_UNLINKED_PAUSE_TRIES} pause commands. Giving up")
+                self._warn_unlinked_pause_gave_up()
             return
 
         self._unlinked_pauses += 1
@@ -1692,17 +1717,28 @@ class Easee(Charger):
                 f" Cars under 'cars:' or 'audi:' without a plug sensor (charger_sensor) can not be linked: {', '.join(no_plug)}."
                 if no_plug else ""
             )
-            self.ADapi.log(
-                f"Easee {self.charger} is charging with no car linked. Pausing it. "
-                "In awaiting_start a car is linked when it reports NoPower, or, for a car under 'cars:' or 'audi:', "
-                "when its plug sensor is on and no other car matches."
-                f"{no_plug_text} Use the guest switch for a car the app does not know.",
-                level = 'WARNING'
-            )
+            self.ADapi.log( ###
+                f"Easee {self.charger} is charging with no car linked. Pausing it. " ###
+                "In awaiting_start a car is linked when it reports NoPower, or, for a car under 'cars:' or 'audi:', " ###
+                "when its plug sensor is on and no other car matches." ###
+                f"{no_plug_text} Use the guest switch for a car the app does not know.", ###
+                level = 'WARNING' ###
+            ) ###
         if self._unlinked_pauses > 1:   # try 1 is the WARNING above
-            self.ADapi.log(f"{self.charger}: pause because no car is linked, try {self._unlinked_pauses}/{EASEE_UNLINKED_PAUSE_TRIES}")
+            self.ADapi.log(f"{self.charger}: pause because no car is linked, try {self._unlinked_pauses}/{EASEE_UNLINKED_PAUSE_TRIES}") ###
+            pass
         self._arm_unlinked_pause_check()
         self._send_stop_command()
+
+    def _warn_unlinked_pause_gave_up(self) -> None:
+        """ All pause commands of this episode are used and the Easee still charges with no car linked:
+            one WARNING and one notification per episode (_ensure_not_charging_unlinked counts). """
+
+        guest_text = " Turn on the guest switch to charge a car the app does not know." if self.guest_manager is not None else ""
+        self._warn_and_notify(
+            f"Easee {self.charger} is still charging with no car linked after {EASEE_UNLINKED_PAUSE_TRIES} pause commands. "
+            f"Giving up: no more pause commands are sent until its status changes or a car is linked.{guest_text}"
+        )
 
     def _arm_unlinked_pause_check(self) -> None:
         if cancel_timer_handler(ADapi = self.ADapi, handler = self._unlinked_pause_handler, name = self.charger):
@@ -1717,7 +1753,7 @@ class Easee(Charger):
         if cancel_timer_handler(ADapi = self.ADapi, handler = self._unlinked_pause_handler, name = self.charger):
             self._unlinked_pause_handler = None
         if self._unlinked_pauses > 0:
-            self.ADapi.log(f"{self.charger}: charging with no link ended after {self._unlinked_pauses} pause commands, status {status}, linked {getattr(self.connected_vehicle, 'carName', None)}")
+            self.ADapi.log(f"{self.charger}: charging with no link ended after {self._unlinked_pauses} pause commands, status {status}, linked {getattr(self.connected_vehicle, 'carName', None)}") ###
             self._unlinked_pauses = 0
 
     # ---- C9: hold ampereCharging over momentary zero `_current` samples ------------------ #
