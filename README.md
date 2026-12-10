@@ -22,6 +22,13 @@ Nothing to do in the configuration. Things that behave differently:
 - **`max_kwh_goal` can be set per month** (optional): a number as before, or a dict with all months 1-12, like `daytax` and `nighttax` in ElectricalPriceCalc. The stored cap (`max_kwh_usage_pr_hour` and the top three hours in the JSON file) now belongs to a month, which is saved in the file as `month`, and it goes back to that month's goal on the first run in a new month. Before, this happened only if the app ran at exactly 00:00 on the 1st; with AppDaemon stopped then, last month's cap stayed all month. A file from an earlier version keeps its cap and is taken to belong to the current month. A changed goal in `apps.yaml` is used from the next reset, not at once.
 - **A guest car that charges again after the Easee reported `completed` is planned again.** Some cars (a BMW i3, for example) report "Finished" when a door is opened and charge again when it is closed. The Easee then goes `completed`, `charging`, and the app paused it, because completion had removed the guest from the charge queue. Now a guest that charges again within `guest_resume_minutes` (default 60, `0` = never, optional on the `easee` entry) of `completed` is planned again with the kWh answered (or the last answer) minus the session energy, but at least 10 kWh. It charges in its window or below the charge price; otherwise the Easee is paused as before, so the pre-heat block stays. Charging again later than that is taken as a full car and is not planned again. Unplugging and plugging in always plans a new session. The charge queue notification can be sent again for the new plan.
 - **Without tomorrow's prices, a low price is charging time from 06:00 to 15:00** (it was 09:00 to 14:00), the same times ElectricalPriceCalc gives no window. A car plugged in at 07:00 or 14:30 with no plan used to wait for tomorrow's prices; it now charges when the price is at or below the limit found from today's prices.
+- **Heater, switch and `climate_commander:` settings follow the YAML at every start.** A key in the entry wins, and a key removed from the entry goes back to its default, the same value a new entry gets: `power` goes back to 300 W (climate) or 1000 W (switch) with the startup WARNING, a consumption sensor is found again by name, and `automate`, `recipient` and `vacation` go back to the current top-level `automate`, `notify_receiver` and main `vacation` switch (a `climate_commander:` entry first takes the ClimateCommander device's vacation switch). `vacation: false` on an entry keeps that heater out of vacation mode. `daytime_savings` on a `heater_switches` entry is now read at every start (before, only when the switch was first saved). Learned and runtime data stays: the consumption learned after save periods, the current save periods, and when a finished appliance is turned on again. Before, removing a key kept the saved value, and `automate`, `recipient` and `vacation` stayed as they were when the entry was first saved.
+- **`vacation_keep_off`** (`climate:` and `heater_switches`) is `vacation_keep_off: true` / `false` on the entry if given, else whether `vacation_keep_off` is in its `options`. One INFO line in the log when the saved value changes. A heater moved from `climate:` to `climate_commander:` keeps its learned data and gets `vacation_keep_off` false (ClimateCommander owns it), with one INFO line.
+- **A switch turned off because its program finished stays off across an AppDaemon reload** (`notify_when_finished` with `turn_off_after` / `turn_off_before`). The time it is turned on again is saved in the JSON file (with `turn_back_on_after: 0`, never). If that time passed while AppDaemon was stopped, the switch is turned on at the start. Before, the next full hour after a reload turned it on.
+- **A finished appliance is not turned on inside a save period**: when `turn_back_on_after` runs out (or has run out at a restart) during a save period, the switch stays off and is turned on when the save period ends. Before, it was turned on and then off again at the next slot.
+- **A heater, switch or `climate_commander:` entry removed from the YAML has its saved data removed** at the next start, with one INFO line per entry. Before, this happened without a log line, and not at all when a `climate_commander:` app started after this app; the removed heater's `power` then still counted in the total heater watts used for the idle consumption. With an older ClimateCommander app that has several devices, a climate the running app no longer has is removed too: its `climate_commander:` entry is ignored with a WARNING once the app has been waited for (10 minutes). Nothing is removed while the app has not started.
+- **Battery level unreadable after a restart**: when a car's battery level can not be read and none has been read since the cable was connected, the stored kWh to charge is kept. The app assumes 10% only when nothing is stored. Before, it assumed 10% and planned almost a full charge until the car reported again.
+- **Easee `idle_current` is found automatically as `switch.<charger>_idle_current`**, the entity the Easee integration creates. Before, the app looked for a `sensor` and never found it.
 
 ### **v1.0.5** – behaviour changes (action needed: add `power:` to every heater)
 
@@ -31,7 +38,7 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
 - **Charging queue priority** is now actually applied to the queue order.
 - **The per-minute check runs at second 5** (not second 0) and charger reduction is skipped in minute 0 if the accumulated consumption sensor has not reset yet.
 - **Stale accumulated sensor**: `reload_config_entry` is called at most every 15 minutes.
-- **Heater power is set with `power` (watts) and no longer learned.** Add `power:` with the rated watts to every `climate`, `heater_switches` and `climate_commander` entry. **Action needed:** a WARNING at startup lists the heaters without it. Without `power` the stored value is kept (or 300 W for a climate, 1000 W for a switch when nothing is stored). Why: learning only ever went up, and until 1.0.5 it stored the sum of several heaters running at the same time, so stored values can be far too high (a 2 kW water heater stored as 6.7 kW). The value is used for the charge plan after save periods, the total heater power, solar overproduction, and as consumption for heaters without a consumption sensor.
+- **Heater power is set with `power` (watts) and no longer learned.** Add `power:` with the rated watts to every `climate`, `heater_switches` and `climate_commander` entry. **Action needed:** a WARNING at startup lists the heaters without it. Without `power` the stored value is kept (or 300 W for a climate, 1000 W for a switch when nothing is stored); from 1.0.6 the default is always used. Why: learning only ever went up, and until 1.0.5 it stored the sum of several heaters running at the same time, so stored values can be far too high (a 2 kW water heater stored as 6.7 kW). The value is used for the charge plan after save periods, the total heater power, solar overproduction, and as consumption for heaters without a consumption sensor.
 - **Json storage** is written atomically, also after learning idle consumption and high usage, and an unreadable file is renamed to `*.corrupt-<time>.json` and the app starts fresh instead of failing to start.
 - **Price app not ready**: if ElectricalPriceCalc has no prices yet at startup the app uses 1 hour slots and retries (for `pricearea`, the price fetch runs in the background). If `electricalPriceApp` cannot be found the app logs an error and stops.
 - **Config is validated**: unknown keys are ignored, but invalid values are logged at ERROR and the app does not start. `options` is optional; `notify_receiver` can be a single name or a list.
@@ -56,9 +63,9 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
   - **A Tesla no longer jumps from the Easee to its own charger** when it reports `Stopped`. A linked car stays linked until the `unlink_grace_minutes` check or the Easee disconnect check ends the link. The car then goes to its own charger if it is plugged in there.
   - **Easee `ready_to_charge` matches a car that reports `Stopped` or `NoPower`**, so a Tesla stopped in the car app on a live Easee stays linked. A new link to the Easee still needs `awaiting_start` and a car that reports `NoPower` (a car under `cars:`: its plug sensor, see above).
   - **A car on its own charger that reports `NoPower` keeps that link** while the app checks whether it is on a free Easee. It is moved only when the check finds it.
-  - **An Easee no longer keeps charging with no car linked**: this is checked every minute and at each status change. An `unavailable` status does not count, and a guest session is a linked car. The Easee is paused, with one warning in the log (no notification, temporary debug line); the pause is checked every minute and sent at most 5 times. The car is linked as usual in `awaiting_start`, which normally happens after the pause (a Tesla when it reports `NoPower`, a car under `cars:` when its plug sensor is `on`), and then charges by its plan. With a cable in and no car linked, the app looks for the car every minute (wake-ups stay at one round per 10 minutes, for cars at home). Charging an Easee from outside the app with no car linked is not supported: it is paused too. There is no option to turn this off. Use the guest switch for a car the app does not know.
+  - **An Easee no longer keeps charging with no car linked**: this is checked every minute and at each status change. An `unavailable` status does not count, and a guest session is a linked car. The Easee is paused, with one WARNING in the log and no notification; the pause is checked every minute and sent at most 5 times. The car is linked as usual in `awaiting_start`, which normally happens after the pause (a Tesla when it reports `NoPower`, a car under `cars:` when its plug sensor is `on`), and then charges by its plan. With a cable in and no car linked, the app looks for the car every minute (wake-ups stay at one round per 10 minutes, for cars at home). Charging an Easee from outside the app with no car linked is not supported: it is paused too. There is no option to turn this off. Use the guest switch for a car the app does not know.
   - **Unplugged from the Easee before the planned start**: after `guest_remove_after_minutes` the car is removed from the charge queue (the charge plan used to stay until its planned start). A car that already reports `Stopped` or `Charging` was moved to its own charger and keeps its plan.
-  - **Battery level unreadable while the cable is in**: the last level read since the cable was connected is used. Before, the app assumed 10%, which planned almost a full charge.
+  - **Battery level unreadable while the cable is in**: the last level read since the cable was connected is used. Before, the app assumed 10%, which planned almost a full charge. With no level read since the cable was connected (after a restart) it still assumed 10% until 1.0.6, which keeps the stored kWh to charge.
   - **Unreadable `data_last_update_time`** no longer counts as fresh data for the link check; the wait still ends after 4 minutes.
   - **An unreadable sensor no longer stops the app or the per-minute check**: session energy, `finishByHour` and charge limit helpers that are `unavailable` keep the last value, and a missing or `unavailable` `software_update` means no update is running. Listeners are no longer set on keys that are not configured.
   - **Wrong or missing names are logged**: a `notify_app` that is not found gives an ERROR, an Easee without an `id` attribute gives an ERROR and uses the charger name as id, and a `tesla` or `easee` entry without a name is skipped with a WARNING.
@@ -78,7 +85,7 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
   - **An offline window temperature sensor** no longer lowers the setpoint: it is treated as exactly at the threshold (`target_indoor_temp + window_offset`). Before, it was compared against the heater target, which lowered the setpoint by the difference between the heater target and the indoor target.
   - **Setpoint only sent when it changes**: the new target is rounded to 0.5 before it is compared with the heater's setpoint. A target of 22.3 with the heater at 22.5 is no longer re-sent every 15 minutes. A setpoint changed by hand is still overwritten at the next run, as before.
   - **Rounding is half up, and the floors come after it**: 22.25 is sent as 22.5 and 22.75 as 23.0 (Python's `round` gave 22.0 and 23.0). The vacation temperature and the climate's `min_temp` are applied after the rounding and sent as they are: a vacation temperature of 13.2 is sent as 13.2, not 13.0.
-  - **Spend periods apply at once**: when the price run (13:01, 00:05) finds a spend period that already covers now, the +1 is sent right away instead of at the next 15 minute run.
+  - **Spend periods apply at once**: when the price run at 13:01 (retried until tomorrow's prices arrive) or after a restart finds a spend period that already covers now, the +1 is sent right away instead of at the next 15 minute run.
   - **Fallback temperature when nothing is configured**: a climate without `save_temp`, `save_temp_offset`, `vacation_temp` or `save` / `vacation` in `temperatures` now uses the climate's own `min_temp` attribute (5 if the entity has none) where it used a fixed 10. The same fallback is used when the heater's setpoint cannot be read during an overconsumption reduce.
   - **Vacation end** sends `hvac_mode: heat` only to a climate that this app turned off (`vacation_keep_off` or the fire alarm). A climate you turned off by hand before leaving stays off. After an AppDaemon restart during vacation, an `off` climate with `vacation_keep_off` counts as turned off by the app.
   - **Window open while the main app reduces the heater**: closing the window no longer clears the overconsumption reduction. The heater is restored when the main app releases it (within minutes), as for any reduced heater. Without a reduction, closing the window restores the normal temperature as before.
@@ -90,7 +97,7 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
   - **Consumption measurement after a save period that ends inside a `daytime_savings` window** (nobody home) now starts 3 minutes after the daytime window ends, with the hours off counted from the start of the reduction. Before, it started 3 minutes after the save period while the heater was still reduced, so the learned value was wrong. A window that crosses midnight and ends tomorrow is measured as before.
   - **Consumption registered once**: the 20 minute check after a save period no longer registers a second sample when the consumption listener already did.
   - **Heaters without a consumption sensor that are `off`** count as 0 W in the overconsumption logic (before: their `power`), so an off boiler is not "reduced" and its watts are not added to what can be turned back on.
-  - **Saved `vacation` is no longer repaired**: a persisted heater with `vacation: false` or `null` and no `vacation` key in the YAML keeps that value (before, the main vacation sensor was silently written in). Set `vacation:` on the entry if the heater should follow the vacation switch. A saved block without the key still loads.
+  - **Saved `vacation` is no longer repaired** (replaced in 1.0.6: the YAML decides `vacation` at every start, see v1.0.6). In 1.0.5 a persisted heater with `vacation: false` or `null` and no `vacation` key in the YAML kept that value.
 - **Charge plan text and notification**: `infotext` now names the cars and their times, for example `Car A, Car B 01:00-04:00; Car C 04:00-06:00`, with all cars that share a window listed together. A car on a fixed price shows as `Charge below 0.8: Car A`, a queued car with no window yet as `Car A, Car B waiting for prices`, and with no car in the queue the text is `No planned charging`. A window that starts a day or more ahead gets the weekday in front. The text follows the plan when a car finishes or a window ends. It is cut with `…` at 255 characters or at the helper's own `max`: a new `input_text` allows 100, and raising its maximum in Home Assistant gives room for more cars. **The notification to `notify_receiver` no longer needs `infotext`.** It is sent when a plan is new or changed: not when a re-plan gives the same plan, not after a restart, not when a car has finished, and not for `waiting for prices` or `No planned charging`.
 - **`charge_now` helper is turned off by the app** when charging is complete or the cable is out. It stayed on before unless something else turned it off. An automation that also turns it off does no harm.
 - **Charging windows are merged only for cars that really overlap.** Two cars with separate windows used to be merged, which could move the second car's window. **Charge plans may change slightly** when several cars are queued.
@@ -442,7 +449,7 @@ To change one of them, stop the app, delete that charger's entry under `charger`
 ### 🚘 Easee Chargers
 
 > [!IMPORTANT]  
-> Locking Easee charger to 3-phase IT net (230V) requires a minimum of 11A to charge. The app can turn down charging as low as 6A, and if so, the charging will stop. To avoid this, set Phase mode to Automatic in your Easee app.
+> Locking Easee charger to 3-phase IT net (230V) requires a minimum of 11A to charge. The app reads the phase mode (`config_phaseMode` on the status sensor): in 3-phase mode it keeps at least 11A, otherwise it can turn charging down to 6A.
 
 > [!NOTE]  
 > Note that not all sensors are activated by default in the Easee integration. Please ensure you activate all relevant sensors to enable the full functionality of the app.
@@ -498,7 +505,7 @@ Create Home Assistant helpers to manage charging:
 
 #### Priority Settings for Cars
 
-Multiple cars with priority levels 1–5 are supported by the app. The app queues the next car based on priority when there's enough power available. If multiple vehicles are in the queue, charging vehicles must reach full capacity or a minimum of 16A before the next charger starts.
+Multiple cars with priority levels 1–5 are supported by the app. The app queues the next car based on priority when there's enough power available. If multiple vehicles are in the queue, the next charger starts when the charging vehicle charges at its maximum amps, or, between 15 minutes past and 12 minutes before the hour, at more than its maximum amps minus 12 (at least 16A).
 
 Priority settings for cars include:
 
@@ -618,14 +625,14 @@ List the ClimateCommander apps under `climate_commander`, with the energy keys f
 | `app` | (required) | Name of the ClimateCommander app. |
 | `climate` | (optional) | Entity id. Needed only for an older ClimateCommander app with `HVAC:`/`Heaters:` lists. Without it the entry waits (up to 10 minutes) for the app to start. |
 | `heater` | (optional) | Alias of `climate`. If both are given, `climate` is used. |
-| `vacation` | the ClimateCommander device's vacation switch | An entity id here overrides it. When the device has no vacation switch, the saved value is kept (the main `vacation` when the entry is first saved). |
+| `vacation` | the ClimateCommander device's vacation switch | An entity id here overrides it. When the device has no vacation switch, the main `vacation` is used. Read at every start. |
 | `namespace` | `main_namespace` | Only used when the ClimateCommander app is not found and `climate` is given; otherwise the device's own namespace is used. |
-| `power` | stored value, else `300` | Rated watts of the heater. Set it: it is not learned. |
+| `power` | `300` | Rated watts of the heater. Set it: it is not learned. |
 | `consumptionSensor`, `kWhconsumptionSensor` | found by name | As for `climate:`. |
 | `max_continuous_hours`, `on_for_minimum`, `pricedrop`, `pricedifference_increase` | `2`, `6`, `1`, `1.07` | Save periods, see [Savings Settings](#-savings-settings). |
 | `priceincrease`, `low_price_max_continuous_hours` | `1`, ElectricalPriceCalc default | Spend periods, see [Spending Settings](#-spending-settings). |
-| `automate` | main `automate` | `false` or an `input_boolean` that is off: no price savings. |
-| `recipient`, `options` | main values | `print_save_hours` logs the save hours. |
+| `automate` | main `automate` | `false` or an `input_boolean` that is off: no price savings. Without the key, the current main value is used at every start. |
+| `recipient`, `options` | main values | `print_save_hours` logs the save hours. `recipient` follows `notify_receiver` like `automate`. |
 
 Notes:
 - The vacation switch (unless `vacation` is set in the entry) and `daytime_savings` are taken from the ClimateCommander device. Windows, temperatures and notifications are configured only there.
@@ -648,7 +655,7 @@ Only hvac mode `heat` is managed by `climate:`. A climate in any other mode (`co
 
 Climate entities are defined under `climate` and you configure the temperature it should heat to, based on the outside temperature. You configure it with the entity ID as `heater`, and the app will attempt to find consumption sensors based on some default zwave naming, or you can define current consumption using the `consumptionSensor` for the current consumption, and `kWhconsumptionSensor` for the total kWh that the climate has used.
 
-Set the heater's rated `power` in watts on every climate and switch (it is not learned from the consumption sensor). The app uses it to calculate how many heaters to turn down to stay below the maximum kWh usage limit, as the consumption of heaters without a consumption sensor, and together with the kWh sensor to calculate the expected available power during charging time. Without `power` a WARNING is logged and the stored value (or 300 W for a climate, 1000 W for a switch) is used.
+Set the heater's rated `power` in watts on every climate and switch (it is not learned from the consumption sensor). The app uses it to calculate how many heaters to turn down to stay below the maximum kWh usage limit, as the consumption of heaters without a consumption sensor, and together with the kWh sensor to calculate the expected available power during charging time. Without `power` a WARNING is logged and 300 W (climate) or 1000 W (switch) is used.
 
 > [!IMPORTANT]  
 > If there is no kWh sensor for the heater, the calculation of needed power to reach normal operations after saving fails. The app still logs total consumption with your `power_consumption` sensor, but this does not take into account if the heater has been turned down for longer periods of time. This might affect calculated charging time.
@@ -713,14 +720,16 @@ Spending hours occur before price increases and the temperature is increased to 
 
 ### 🏖️ Vacation State
 
-Turns down temperature to `vacation` setting. Heater uses the default vacation switch if not configured for heater.
+Turns down temperature to `vacation` setting. Heater uses the default vacation switch if not configured for heater. This is read at every start: removing `vacation` from an entry goes back to the default, and `vacation: false` keeps that heater out of vacation mode.
 
-You can define `vacation_keep_off`in options to keep the switch / climate off during vacation.
+You can define `vacation_keep_off` in options to keep the switch / climate off during vacation.
 
 ```yaml
       options:
         - vacation_keep_off
 ```
+
+`vacation_keep_off: true` or `false` on the entry does the same and wins over `options`. It is read at every start: removing the option (or setting `vacation_keep_off: false`) turns it off again.
 ---
 
 ### 🪟 Window Sensors
@@ -745,7 +754,7 @@ The `daytime_savings` has a start and stop time. The time accepts the start time
 
 ### 📩 Recipients
 
-Define custom recipients per climate or use recipients defined in the main configuration.
+Define custom recipients per climate or use recipients defined in the main configuration. A heater entry without its own `recipient` uses the current `notify_receiver` at every start, and the same goes for `automate`.
 
 ---
 
@@ -836,7 +845,7 @@ A switch with a power sensor can also tell you when the appliance has finished, 
 
 The appliance counts as running when the power has been above `start_threshold` for `start_duration` seconds, and as finished when it has then been below `stop_threshold` for `stop_duration` seconds. A notification with a "Turn Off" button is sent. If the program finishes between `turn_off_after` and `turn_off_before` the switch is turned off automatically, and turned on again after `turn_back_on_after` seconds. The notification works on its own: without `turn_off_after` and `turn_off_before` (or with a value that cannot be read as a time) nothing is turned off automatically. Nothing is sent when the power fell because the app itself switched the appliance off (to save electricity, or for a fire alarm), and none while the sensor is `unavailable`. A sensor that becomes `unavailable` in the middle of a program forgets that program, so it does not count as finished when it comes back low.
 
-`turn_back_on_after` is a power cycle, not "off for the night". The default of 60 seconds turns the switch off and on again, which silences an appliance that beeps until it is powered down. For "off until the morning" use `0` (the app never turns it on again; the next person to turn it on by hand, or in Home Assistant, ends it) or a long value in seconds. While the app has turned the appliance off this way, the hourly runner that normally keeps a switch on leaves it off.
+`turn_back_on_after` is a power cycle, not "off for the night". The default of 60 seconds turns the switch off and on again, which silences an appliance that beeps until it is powered down. For "off until the morning" use `0` (the app never turns it on again; the next person to turn it on by hand, or in Home Assistant, ends it) or a long value in seconds. While the app has turned the appliance off this way, the hourly runner that normally keeps a switch on leaves it off. This is saved in the JSON file, so it holds across an AppDaemon reload; a turn-on time that passed while AppDaemon was stopped turns the switch on at the start. Inside a save period the switch is not turned on: it stays off until the save period ends, and then the hourly runner turns it on.
 
 | Key | Default | Description |
 |---|---|---|
@@ -845,9 +854,9 @@ The appliance counts as running when the power has been above `start_threshold` 
 | `turn_off_after` / `turn_off_before` | `22:00:00` / `07:00:00` | Window for the automatic turn-off. Both are needed for the turn-off; the notification works without them. |
 | `start_threshold` / `stop_threshold` | `100` / `15` | Watts. |
 | `start_duration` / `stop_duration` | `30` / `30` | Seconds the power must stay above / below the threshold. Raise `stop_duration` for appliances with long low-power phases. |
-| `turn_back_on_after` | `60` | Seconds until the switch is turned on again after the app turned it off (a power cycle). `0` never turns it on again; it stays off until someone turns it on. |
+| `turn_back_on_after` | `60` | Seconds until the switch is turned on again after the app turned it off (a power cycle); inside a save period, when the save period ends. `0` never turns it on again; it stays off until someone turns it on, also across an AppDaemon reload. |
 
-These keys are saved with the switch. A key you set in the YAML replaces the saved value at the next start. Removing a key from the YAML keeps the saved value, so set `notify_when_finished: false` to turn it off. Switches that control a hot-water boiler leave `notify_when_finished` off.
+These keys follow the YAML at every start: a key you remove goes back to the default in the table, so removing `notify_when_finished` turns it off. Switches that control a hot-water boiler leave `notify_when_finished` off.
 
 ---
 
@@ -859,7 +868,7 @@ Pull request against the dev branch is much appriciated.
 
 ## 📄 Example App Configuration
 
-Putting it all together in a configuration. All numbers are default values
+Putting it all together in a configuration. Numbers are the defaults where a key has one, except these examples: every `power`, the climate's `save_temp_offset`, `save_temp`, `vacation_temp`, `temperatures`, `on_for_minimum: 12` and `getting_cold: 20` (defaults 6 and 18), and the switch's `max_continuous_hours: 8`, `on_for_minimum: 8` and `pricedrop: 0.3` (defaults 2, 6 and 1). `climate:` is deprecated: new setups use [`climate_commander`](#-climates-controlled-by-climatecommander-climate_commander).
 
 ```yaml
 electricity:

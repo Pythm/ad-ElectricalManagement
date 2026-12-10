@@ -189,6 +189,9 @@ class HeaterBlock(BaseModel):
     start_duration: int = 30
     stop_duration: int = 30
     turn_back_on_after: int = 60
+    # Set while a finished appliance is kept off (turn_off_appliance), so a reload does not turn it on.
+    # The time it is turned on again; far in the future for turn_back_on_after 0.
+    off_by_finish_until: Optional[datetime] = None
 
     ConsumptionData: Dict[int, Dict[int, TempConsumption]] = Field(default_factory=dict)
     prev_consumption: float = 0.0

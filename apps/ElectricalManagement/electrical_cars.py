@@ -439,6 +439,8 @@ class Car:
             return self.car_data.kWh_remain_to_charge
         if self.car_data.charge_limit:
             battery_pct = self.car_battery_soc()
+            if battery_pct is None:
+                return float(self.car_data.kWh_remain_to_charge)
             limit_pct = self.ADapi.get_state(self.car_data.charge_limit, namespace = self.namespace)
             try:
                 battery_pct = float(battery_pct)
@@ -456,8 +458,9 @@ class Car:
             return self.car_data.kWh_remain_to_charge
         return -2
 
-    def car_battery_soc(self) -> int:
-        """ Returns battery State of charge.
+    def car_battery_soc(self) -> Optional[float]:
+        """ Returns battery State of charge. None when it can not be read, none is cached since the
+            cable went in and a kWh to charge is stored: kWhRemaining then keeps that stored kWh.
         """
         SOC = -1
         if self.car_data.battery_sensor:
@@ -482,6 +485,9 @@ class Car:
                 kWhRemain = float(self.car_data.kWh_remain_to_charge)
             except Exception:
                 kWhRemain = -1
+            if kWhRemain > 0:
+                # owner: keep the last known kWh rather than guess the battery level (after a restart).
+                return None
             if kWhRemain == -1:
                 SOC = 100
             else:

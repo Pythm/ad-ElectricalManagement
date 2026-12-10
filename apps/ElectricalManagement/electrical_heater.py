@@ -4,9 +4,10 @@ import bisect
 import math
 import weakref
 
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Tuple
 
-from pydantic_models import TempConsumption
+from pydantic_models import PeakHour, TempConsumption
 from utils import (
     UNAVAIL,
     cancel_timer_handler,
@@ -18,6 +19,9 @@ from utils import (
 
 # ADapi of each app instance that has logged the "update ElectricalPriceCalc" warning, so it is logged once per app.
 _warned_no_lowest_hours = weakref.WeakSet()
+
+# Saved off_by_finish_until for turn_back_on_after 0: the app does not turn the switch on again.
+OFF_UNTIL_TURNED_ON = datetime(9999, 1, 1, tzinfo = timezone.utc)
 
 class Heater:
     """ Heater
@@ -77,7 +81,6 @@ class Heater:
         self.kWh_consumption_when_turned_on:float = 0.0
         self.isSaveState:bool = False
         self.isOverconsumption:bool = False   # set by the main app only (overconsumption reduce / restore)
-        self.window_save:bool = False         # set while a window is open; independent of isOverconsumption
         self.increase_now:bool = False
         # True after the finished-appliance logic (On_off_switch.turn_off_appliance) turned the switch off.
         # Checked by heater_setNewValues so the slot runner does not turn it on again before turn_back_on.
@@ -119,7 +122,6 @@ class Heater:
                 # that is already open lowers the heater at once.
                 if self.ADapi.get_state(window, namespace = self.namespace) == 'on':
                     self.windows_is_open = True
-                    self.window_save = True
 
                 # Intentional asymmetry: 'open' must last 120 s (a window opened briefly for airing
                 # does not lower the heater), 'closed' is reacted to at once.
@@ -132,6 +134,10 @@ class Heater:
                     new = 'off',
                     namespace = self.namespace
                 )
+
+    def _persist(self) -> None:
+        if self.persist_callback is not None:
+            self.persist_callback()
 
     def _unavailable_now(self, state) -> bool:
         """ True when the entity's state is unavailable/unknown (or missing). The transition in and out
@@ -173,7 +179,7 @@ class Heater:
         """ Updates time to save and spend based on self.electricalPriceApp.find_times_to_save()
             Will also find cheapest times to heat hotwater boilers and other on/off switches when on vacation. """
 
-        self.heater_data.time_to_save = self.electricalPriceApp.find_times_to_save(
+        save_hours = self.electricalPriceApp.find_times_to_save(
             pricedrop = self.heater_data.pricedrop,
             max_continuous_hours = self.heater_data.max_continuous_hours,
             on_for_minimum = self.heater_data.on_for_minimum,
@@ -181,6 +187,10 @@ class Heater:
             reset_continuous_hours = self.reset_continuous_hours,
             previous_save_hours = self.heater_data.time_to_save
         )
+        # Stored as this app's own PeakHour, the field's type (pydantic may warn when it saves another class).
+        self.heater_data.time_to_save = [
+            PeakHour(start = p.start, end = p.end, duration = p.duration) for p in save_hours or []
+        ]
         if (
             self.vacation_state
             and (self.HeatAt is None
@@ -190,7 +200,7 @@ class Heater:
             self.HeatAt, self.EndAt, self.price = self.electricalPriceApp.get_Continuous_Cheapest_Time(
                 hoursTotal = 2,
                 calculateBeforeNextDayPrices = not self.electricalPriceApp.tomorrow_valid,
-		        finishByHour = 24,
+                finishByHour = 24,
                 startBeforePrice = 0.02, 
                 stopAtPriceIncrease = 0.01
             )
@@ -243,6 +253,9 @@ class Heater:
         if isOn:
             # Someone (or turn_back_on) turned it on: the finished-appliance turn-off is over.
             self.turned_off_by_finish = False
+            if self.heater_data.off_by_finish_until is not None:
+                self.heater_data.off_by_finish_until = None
+                self._persist()
         elif self.turned_off_by_finish:
             # Turned off by turn_off_appliance (notify_when_finished). Only turn_back_on, after
             # turn_back_on_after seconds, or a manual turn-on ends this. With turn_back_on_after: 0
@@ -267,11 +280,7 @@ class Heater:
                 )
             self.isSaveState = False
             return
-        if (
-            self._is_time_within_any_save_range()
-            and self.automate
-            and not self.charging_scheduler.isChargingTime()
-        ):
+        if self._keeps_off_to_save():
             if isOn:
                 self.ADapi.call_service('switch/turn_off',
                     entity_id = self.heater,
@@ -563,7 +572,6 @@ class Heater:
         if self.numWindowsOpened() != 0:
             self.windows_is_open = True
             self.notify_on_window_closed = True
-            self.window_save = True
             self.heater_setNewValues()
 
     def windowClosed(self, entity, attribute, old, new, kwargs) -> None:
@@ -573,7 +581,6 @@ class Heater:
         if self.numWindowsOpened() == 0:
             self.windows_is_open = False
             self.notify_on_window_open = True
-            self.window_save = False
             if not self.isOverconsumption:
                 self.heater_setNewValues()
 
@@ -587,6 +594,15 @@ class Heater:
             if self.ADapi.get_state(window, namespace = self.namespace) == 'on':
                 opened += 1
         return opened
+
+    def _keeps_off_to_save(self) -> bool:
+        """ The slot runner keeps a switch off now: a save period, automation on and no charging time. """
+
+        return (
+            self._is_time_within_any_save_range()
+            and self.automate
+            and not self.charging_scheduler.isChargingTime()
+        )
 
     def _is_time_within_any_save_range(self):
 
@@ -1128,6 +1144,30 @@ class On_off_switch(Heater):
         # turn-off needs both turn_off_after and turn_off_before, see _dryer_is_stopping.
         if self.heater_data.notify_when_finished:
             self.start_finished_detection()
+        if self.heater_data.off_by_finish_until is not None:
+            self._restore_off_by_finish()
+
+    def _restore_off_by_finish(self) -> None:
+        """ owner: the finished-appliance turn-off survives a reload. Still off: kept off until the saved
+            time (timer armed again), or turn_back_on now when that time has passed. Seen on: it is over. """
+
+        until = self.heater_data.off_by_finish_until
+        state = self.ADapi.get_state(self.heater, namespace = self.namespace)
+        if state == 'on':
+            self.heater_data.off_by_finish_until = None
+            self._persist()
+            return
+        seconds_left = (until - self.ADapi.datetime(aware = True)).total_seconds()
+        if seconds_left > 0:
+            self.turned_off_by_finish = True
+            if until != OFF_UNTIL_TURNED_ON:
+                self.turn_back_on_handler = self.ADapi.run_in(self.turn_back_on, math.ceil(seconds_left))
+        elif state == 'off':
+            self.turn_back_on()
+        else:
+            # Unavailable now: no command; the slot runner handles it when it is back.
+            self.heater_data.off_by_finish_until = None
+            self._persist()
 
     def start_finished_detection(self) -> None:
         """ Starts watching the consumption sensor for a program that starts and finishes. """
@@ -1239,10 +1279,22 @@ class On_off_switch(Heater):
             if self.turn_back_on_handler is not None:
                 self.ADapi.cancel_timer(self.turn_back_on_handler, silent = True)
             self.turn_back_on_handler = self.ADapi.run_in(self.turn_back_on, self.heater_data.turn_back_on_after)
+            self.heater_data.off_by_finish_until = (
+                self.ADapi.datetime(aware = True) + timedelta(seconds = self.heater_data.turn_back_on_after)
+            )
+        else:
+            self.heater_data.off_by_finish_until = OFF_UNTIL_TURNED_ON
+        self._persist()
 
     def turn_back_on(self, **kwargs) -> None:
         self.turn_back_on_handler = None
         self.turned_off_by_finish = False
+        if self.heater_data.off_by_finish_until is not None:
+            self.heater_data.off_by_finish_until = None
+            self._persist()
+        if self._keeps_off_to_save():
+            # owner: not turned on inside a save period; the slot runner turns it on when the period is over.
+            return
         self.ADapi.call_service('switch/turn_on',
             entity_id = self.heater,
             namespace = self.namespace
