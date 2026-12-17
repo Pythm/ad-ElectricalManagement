@@ -1918,6 +1918,10 @@ class ElectricalUsage(ad.ADBase):
 
             car_connected_to_charger = True
             ChargingState = car.getCarChargerState()
+            if ChargingState == 'Disconnected' and car.external_charger_holds_car():
+                # A Tesla paused by the external charger reports Disconnected with the cable still in. The
+                # charger it is linked to decides here; the car's unlink grace period handles a car that left.
+                ChargingState = car.connected_charger.getChargingState()
             if car.connected_charger is None or not ChargingState:
                 # An unlinked car now reports its OWN state (getCarChargerState no longer returns
                 # False without a charger). It must not enter the charger branches below, which

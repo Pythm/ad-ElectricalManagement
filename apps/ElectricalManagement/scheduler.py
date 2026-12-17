@@ -113,6 +113,11 @@ class Scheduler:
 
         return next((c for c in self.chargingQueue if c.vehicle_id == vehicle_id), None)
 
+    def isQueued(self, vehicle_id: str) -> bool:
+        """ True when *vehicle_id* has an entry in the charge queue (a plan, or waiting for prices) """
+
+        return self._entry_for(vehicle_id) is not None
+
     def _vehicle_priority_map(self) -> dict[str, int]:
         """ A lookup table that maps every vehicle_id that is currently in the *charging* queue to its `priority` value. """
 

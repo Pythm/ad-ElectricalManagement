@@ -811,6 +811,12 @@ class Charger:
         """ A car's link to this charger has ended. Easee overrides this: it can charge with no car linked. """
         pass
 
+    def cable_in_for_linked_car(self) -> Optional[bool]:
+        """ The charger's own reading of the cable for the car linked to it: True = cable in with a
+            session running or waiting, False = cable out, None = no reading of its own (the car's
+            sensors decide). Easee overrides this. """
+        return None
+
     def check_unlinked(self) -> None:
         """ Runs every minute from the core. Easee and Tesla_charger override this. """
         pass
@@ -1658,6 +1664,18 @@ class Easee(Charger):
         if self.charger_data.charger_sensor is None:
             return None
         return self.ADapi.get_state(self.charger_data.charger_sensor, namespace = self.namespace)
+
+    def cable_in_for_linked_car(self) -> Optional[bool]:
+        """ Raw Easee status (getChargingState maps 'disconnected' to 'awaiting_start' while a car is
+            linked, so it can not tell): awaiting_start / ready_to_charge / charging = True,
+            disconnected = False, anything else (completed, unavailable) = None. """
+
+        status = self._raw_status()
+        if status in ('awaiting_start', 'ready_to_charge', 'charging'):
+            return True
+        if status == 'disconnected':
+            return False
+        return None
 
     def check_unlinked(self) -> None:
         """ Runs every minute: no status event follows an unlink or a restart. With a cable in and no

@@ -303,10 +303,18 @@ class Car:
         """
         if self.getLocation() == 'home':
             if self.car_data.charger_sensor is not None:
-                return self.ADapi.get_state(self.car_data.charger_sensor, namespace = self.namespace) == 'on'
+                if self.ADapi.get_state(self.car_data.charger_sensor, namespace = self.namespace) == 'on':
+                    return True
+                return self.external_charger_holds_car()
             if self.connected_charger is not None:
                 return self.connected_charger.getChargingState() not in ['Disconnected']
             return True
+        return False
+
+    def external_charger_holds_car(self) -> bool:
+        """ True when the car's own 'cable out' / 'Disconnected' must give way to the external charger it is
+            linked to, because that charger still reads its cable in. Only cars whose own reading is known to
+            be wrong in this way override it (Tesla_car); the others keep their own reading. """
         return False
 
     def asleep(self) -> bool:
@@ -731,7 +739,10 @@ class Tesla_car(Car):
             car_status = new
         ):
             # Car and charger agree again: a pending grace check is no longer needed.
+            grace_was_pending = self._unlink_grace_handler is not None
             self._cancel_unlink_grace()
+            if grace_was_pending:
+                self._replan_if_plan_lost()
             return
 
         if (
@@ -774,9 +785,36 @@ class Tesla_car(Car):
             state = 'Charging'
         if charger.compareChargingState(car_status = state):
             self.ADapi.log(f"{self.carName}: grace period over, car reports {state} and matches charger. Keeping link") ###
+            self._replan_if_plan_lost()
             return
         self.ADapi.log(f"State of car is {state} not equal to charger: {charger.getChargingState()} after grace period. Need to unlink") ###
         self._unlink_and_try_onboard()
+
+    def external_charger_holds_car(self) -> bool:
+        """ A Tesla whose charging is paused by an external charger (Easee) unlocks its charge port and reports
+            its cable out / 'Disconnected' for a while, with the cable still in. While the external charger it
+            is linked to reads its cable in, that charger decides: the plan stays, and the unlink grace period
+            settles a car that really left (a wrong link). """
+
+        charger = self.connected_charger
+        return (
+            charger is not None
+            and charger is not self.onboard_charger
+            and charger.cable_in_for_linked_car() is True
+        )
+
+    def _replan_if_plan_lost(self) -> None:
+        """ Safety net after a car/charger mismatch that ended with the link kept: if the car lost its plan in
+            between and still needs charge, it is planned again. Without it, nothing re-plans a car that waits
+            on an external charger until the next cable event or new prices. """
+
+        if self.charging_scheduler.isQueued(vehicle_id = self.vehicle_id):
+            return
+        if self.charging_on_solar or self.charge_only_on_solar:
+            return
+        if self.kWhRemaining() > 0 and self.isConnected():
+            self.ADapi.log(f"{self.carName}: no charge plan after the car matched {getattr(self.connected_charger, 'charger', None)} again. Planning") ###
+            self.findNewChargeTime()
 
     def _unlink_and_try_onboard(self) -> None:
         """ Unlinks the car. The onboard charger does not look for its car while the car is linked to
