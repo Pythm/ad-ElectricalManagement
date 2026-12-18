@@ -129,7 +129,7 @@ Tesla and Easee chargers: `guest`, `min_ampere`, `maxChargerAmpere`, `volts` and
 | `heater_switches` `switch` | `switch.*` | Water heater relay, smart plug of a dryer, etc. |
 | `consumptionSensor` | `sensor`, device_class `power`, unit `W` | Same device as the heater or switch. |
 | `kWhconsumptionSensor` | `sensor`, device_class `energy`, `total_increasing` | Same device. |
-| `indoor_sensor_temp`, `window_temp` | `sensor`, device_class `temperature` | In that room. |
+| `indoor_sensor_temp`, `window_temp` | `sensor`, device_class `temperature` | In that room. A room sensor, not the floor sensor: it only lowers the table setpoint when the room is above `target_indoor_temp`; without it the climate's own reading is not used for the setpoint. |
 | `windowsensors` | `binary_sensor`, device_class `window`/`door`/`opening` | `climate:` only. |
 | `daytime_savings` `presence` | `person.*` | |
 

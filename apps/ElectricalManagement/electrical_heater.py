@@ -930,6 +930,7 @@ class Climate(Heater):
 
         in_temp:float = -50
         in_temp_set:bool = False
+        room_temp_set:bool = False   # True only with a reading from indoor_sensor_temp
         if self.heater_data.indoor_sensor_temp is not None:
             try:
                 in_temp = float(self.ADapi.get_state(self.heater_data.indoor_sensor_temp, namespace = self.namespace))
@@ -937,20 +938,18 @@ class Climate(Heater):
                 self.ADapi.log(f"{self.heater} has no temperature. Probably offline", level = 'DEBUG')
             else:
                 in_temp_set = True
+                room_temp_set = True
 
         if self.heater_data.indoor_sensor_temp is None or not in_temp_set:
             try:
                 in_temp = float(self.ADapi.get_state(self.heater, namespace = self.namespace, attribute='current_temperature'))
-                self.ADapi.log(
-                    f"{self.heater} Not able to get new inside temperature from {self.heater_data.indoor_sensor_temp}. "
-                    f"Getting in temp from heater. It is: {in_temp}",
-                    level = 'DEBUG'
-                )
             except (TypeError, AttributeError, ValueError) as te:
                 self.ADapi.log(f"{self.heater} has no temperature. Probably offline. Error: {te}", level = 'DEBUG')
             else:
                 in_temp_set = True
         # in_temp_set False from here on means: no indoor temperature is known (in_temp is the -50 sentinel).
+        # The climate's own current_temperature (often a floor sensor) is used for the window notifications
+        # only, never for the setpoint.
 
         # Set Target temperatures
         if 'offset' in target_temp:
@@ -982,7 +981,8 @@ class Climate(Heater):
             if window_temp > self.target_indoor_temp + self.heater_data.window_offset:
                 adjust = float(window_temp - (self.target_indoor_temp + self.heater_data.window_offset))
 
-        if in_temp > self.target_indoor_temp:
+        # The setpoint is the table value; only a room reading above the indoor target lowers it.
+        if room_temp_set and in_temp > self.target_indoor_temp:
             adjust += float(in_temp - self.target_indoor_temp)
         # The total correction (window sensor plus indoor sensor) is capped at 3 degrees, so a sunny
         # window reading 35 lowers the setpoint by 3, not down to the floor.
