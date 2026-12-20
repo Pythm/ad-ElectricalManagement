@@ -66,7 +66,7 @@ The top-level keys are validated by `ElectricalManagementConfig` in `pydantic_mo
 | `max_kwh_goal` | float or dict 1..12 | 15 | Hourly cap in kWh, one number or one per month (a dict must cover all 12 months, values above 0). The cap in use is stored in the JSON with its month and rises by 5 when the average of the top 3 hours exceeds it. |
 | `buffer` | float | 0.4 | kWh kept free under the cap. |
 | `options` | list | `[]` | `notify_overconsumption`, `notify_overconsumption_also_when_away`, `pause_charging`, `notify_charge_error` (critical notification when a car does not start charging, see below). Others: WARNING. |
-| `agent_gateway` | str | none | Name of an agent gateway app (used like `notify_app`, put it in `dependencies`). Critical notifications are handed to its `send_critical(...)` with this app's `notify_app`; the gateway decides and sends, also when its agent does not answer in time. Not running or failing: sent at once with a WARNING. |
+| `agent_gateway` | str | none | Name of an agent gateway app (used like `notify_app`, put it in `dependencies`). Only decisions that can use an agent are asked (today: the charge error notification: `notify_critical` / `notify_normal` / `skip`); all other notifications go straight to `notify_app`. The app acts on the answer itself. Not running or failing: the default at once with a WARNING; no answer: the default after 20 min. |
 | `automate` | bool or entity | `true` | Default `automate` for every heater entry. |
 | `vacation` | entity | `input_boolean.vacation` if it exists | Main vacation switch. `away_state` is an older name; if both are set, `away_state` wins. |
 | `infotext` | entity | none | `input_text` that shows the plan: `Car A, Car B 01:00-04:00; Car C waiting for prices; Charge below 0.8: Car D`, or `No planned charging` with no car in the queue. Cut with `…` at the helper's `max` (a new helper holds 100, tell the user to raise it to 255 with several cars). Notifications to `notify_receiver` do not need it. |
@@ -202,7 +202,7 @@ Read the user's block before changing anything, and report:
 - Listens to `WEATHER_CHANGE` (`temp`; `climate:` entries also use `rain` and `wind`).
 - Listens to `mobile_app_notification_action` for its own notification buttons (find new charge time, add a high consumption hour, guest kWh / charge now, kWh / charge now for a car linked to an Easee on its plug, turn off a finished appliance).
 - Sends to ClimateCommander devices: `set_power_state(state, valid_minutes = 45, source = 'ElectricalManagement')` with `normal`, `save`, `spend` or `reduce`, re-sent at least every 10 min and within a minute after a CC reload. Without a new call the CC device goes back to `normal` after 45 min. EM also reads `get_device(climate)`, `heater`, `namespace`, `vacation_entity`, `daytime_savings` and `in_daytime_saving()`.
-- Calls `send_critical(source, kind, context, notify_app, message, message_title, message_recipient, also_if_not_home, data)` on the `agent_gateway` app when set. Fires no events. No app in the sibling repos calls this app with `get_app` (checked 2026-10-23).
+- Calls `request(source, kind, context, choices, default, callback)` on the `agent_gateway` app when set; the gateway calls `callback(decision, extra)` once (from its own thread; this app hands it over to its own thread with `run_in(..., 0)`). Fires no events. No app in the sibling repos calls this app with `get_app` (checked 2026-10-23).
 
 ## Dependency pitfalls
 
@@ -235,8 +235,9 @@ Read the user's block before changing anything, and report:
 | `Easee <charger> is still charging with no car linked after 5 pause commands. Giving up: ...` (WARNING and a notification, once per episode) | The pause commands do not stop the Easee. Check the Easee itself (its app, a schedule, another system that controls it), or use the guest switch for a car the app does not know. No more pause commands are sent until the status changes or a car is linked. |
 | `<car>: '<key>: <value>' in the configuration is not valid ...` (ERROR) | `wake_when_stale`, `unlink_grace_minutes`, `refresh_when_due_minutes` or `charge_error_minutes` has a wrong value; the default is used. |
 | `<car> is not charging. Charging was started <n> minutes ago, but the car still reports <state>. ...` (WARNING, also a critical notification) | Option `notify_charge_error`: the car does not answer the start commands. Unplug and plug in the cable; check the charger and the car app. |
-| `agent_gateway '<name>' is not running. Sending the critical notification without it.` (WARNING) | Wrong `agent_gateway` name, or the gateway app failed to start. |
-| `agent_gateway '<name>' failed (...). Sending the critical notification without it.` (WARNING) | The gateway app raised an error in `send_critical`; check its log. |
+| `agent_gateway '<name>' is not running. Using '<default>' for <kind>.` (WARNING) | Wrong `agent_gateway` name, or the gateway app failed to start. |
+| `Charge error notification skipped by the agent: <reason>` (INFO) | The agent decided not to send it. |
+| `agent_gateway '<name>' failed (...). Using '<default>' for <kind>.` (WARNING) | The gateway app raised an error in `request`; check its log. |
 | `<charger> reports charging during a fire alarm, but the car is not home. No stop sent.` (WARNING) | The car is charging somewhere else, or its location is `unavailable` / `unknown`. |
 | `notify_app '<name>' was not found ...` (ERROR) | Wrong name, the notify app failed, or no `dependencies` on it. |
 | `<charger>: no 'id' attribute on <sensor> ...` (ERROR) | Easee integration not loaded, or a wrong status sensor. Reload after it runs. |

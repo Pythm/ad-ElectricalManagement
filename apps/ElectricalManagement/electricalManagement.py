@@ -12,6 +12,7 @@ import importlib.util
 import copy
 
 import bisect
+import uuid
 from datetime import datetime, timedelta, time as dt_time
 from typing import Any, List, Tuple, Iterable, Optional
 
@@ -100,6 +101,11 @@ UNDER_TARGET_LAST_MINUTES = 3
 # charging queue
 START_CHARGING_MIN_AVAILABLE_WH = 1300
 START_NEXT_CHARGER_MIN_AVAILABLE_WH = 1600
+
+# Agent gateway (`agent_gateway`, see _ask_agent): the gateway answers within its own timeout (normally 15 min);
+# if it never calls back, the default decision is used after this many minutes.
+AGENT_GATEWAY_SAFETY_MINUTES = 20
+CHARGE_ERROR_CHOICES = ('notify_critical', 'notify_normal', 'skip')
 START_CHARGING_MIN_REMAINING_MINUTES = 3
 FIND_NEXT_CHARGER_EVERY_N_CHECKS = 5
 # heaters
@@ -475,8 +481,9 @@ class ElectricalUsage(ad.ADBase):
         else:
             self.notify_app = Notify_Mobiles(self.ADapi, self.HASS_namespace)
 
-        # Critical notifications are handed to this app (an agent gateway) when it is configured; see _send_critical.
+        # Decisions that need an agent are asked from this app (an agent gateway) when configured; see _ask_agent.
         self.agent_gateway_name = self.cfg.agent_gateway
+        self._agent_requests:dict = {}
 
         self.home_name = self.cfg.home_name
 
@@ -1643,62 +1650,97 @@ class ElectricalUsage(ad.ADBase):
                 self._notify_charge_error(facts)
 
     def _notify_charge_error(self, facts:dict) -> None:
+        """ The car does not answer the start commands. The notification is critical by default; with an
+            agent gateway the agent may send it critical, as a normal notification, or skip it, and may
+            give its own text. """
+
         state = facts['car_state'] or facts['charger_state']
         message = (
             f"{facts['car']} is not charging. Charging was started {facts['minutes_trying']} minutes ago, "
             f"but the car still reports {state}. Try to unplug the cable and plug it in again."
         )
         self.ADapi.log(message, level = 'WARNING')
-        self._send_critical(
-            message = message,
-            message_title = "Charging error",
+        self._ask_agent(
             kind = 'charge_error',
-            context = facts,
+            context = dict(facts, message = message),
+            choices = list(CHARGE_ERROR_CHOICES),
+            default = 'notify_critical',
+            on_decision = self._charge_error_decided,
+            message = message,
         )
 
-    def _send_critical(self, message:str, message_title:str, kind:str, context:dict) -> None:
-        """ Sends a critical notification (it rings through silent mode) to notify_receiver.
-
-            With `agent_gateway` set and that app running, the notification is handed to the gateway's
-            send_critical(...) together with this app's notify_app. The gateway decides whether to send it
-            as it is, changed, as a normal notification, or not at all, and sends it itself with that
-            notify_app when its agent does not answer in time (the gateway's own timeout, 15 min in the
-            owner's rule). Without a gateway, or when the app is not running, it is sent here at once. """
-
-        kwargs = dict(
-            message = message,
-            message_title = message_title,
+    def _charge_error_decided(self, decision:str, extra:dict, message:str) -> None:
+        if decision == 'skip':
+            self.ADapi.log(f"Charge error notification skipped by the agent: {extra.get('reason') or 'no reason given'}", level = 'INFO')
+            return
+        text = extra.get('message') if isinstance(extra.get('message'), str) and extra.get('message') else message
+        if self.notify_app is None:
+            self.ADapi.log(f"No notify app: charge error notification not sent: {text}", level = 'WARNING')
+            return
+        self.notify_app.send_notification(
+            message = text,
+            message_title = "Charging error",
             message_recipient = list(self.recipients or []),
             also_if_not_home = False,
-            data = critical_notification_data(),
+            data = critical_notification_data() if decision == 'notify_critical' else {'clickAction': 'noAction'},
+        )
+
+    def _ask_agent(self, kind:str, context:dict, choices:list, default:str, on_decision, **kwargs) -> None:
+        """ Asks the agent gateway app (`agent_gateway`) to decide between `choices`; `on_decision(decision,
+            extra, **kwargs)` then runs in this app's thread. Only decisions that need an agent come here;
+            normal notifications go straight to notify_app.
+
+            Gateway API (the gateway is its own app, like notify_app):
+                gateway.request(source, kind, context, choices, default, callback)
+            returns at once; the gateway calls callback(decision, extra) once, with `default` when its agent
+            does not answer within the gateway's timeout. A decision that is not in `choices` counts as
+            `default`; `extra` is a dict (e.g. 'message' for a new text, 'reason').
+            Without a gateway, when it is not running or the call raises: `default` at once. If the gateway
+            never calls back, `default` is used after AGENT_GATEWAY_SAFETY_MINUTES. """
+
+        request_id = uuid.uuid4().hex
+        self._agent_requests[request_id] = dict(
+            on_decision = on_decision, kwargs = kwargs, choices = list(choices), default = default,
+            safety = None,
         )
         name = getattr(self, 'agent_gateway_name', None)
-        if name:
-            gateway = self.ADapi.get_app(name)
-            if gateway is None:
-                self.ADapi.log(
-                    f"agent_gateway '{name}' is not running. Sending the critical notification without it.",
-                    level = 'WARNING'
+        gateway = self.ADapi.get_app(name) if name else None
+        if name and gateway is None:
+            self.ADapi.log(f"agent_gateway '{name}' is not running. Using '{default}' for {kind}.", level = 'WARNING')
+        if gateway is not None:
+            self._agent_requests[request_id]['safety'] = self.ADapi.run_in(
+                self._agent_decision, AGENT_GATEWAY_SAFETY_MINUTES * 60,
+                request_id = request_id, decision = default, extra = {'reason': 'no answer from the agent gateway'},
+            )
+            def callback(decision, extra = None, _rid = request_id):
+                # Called from the gateway's thread: hand over to this app's thread.
+                self.ADapi.run_in(self._agent_decision, 0,
+                    request_id = _rid, decision = decision, extra = extra if isinstance(extra, dict) else {})
+            try:
+                gateway.request(
+                    source = self.name,
+                    kind = kind,
+                    context = context,
+                    choices = list(choices),
+                    default = default,
+                    callback = callback,
                 )
-            else:
-                try:
-                    gateway.send_critical(
-                        source = self.name,
-                        kind = kind,
-                        context = context,
-                        notify_app = self.notify_app,
-                        **kwargs
-                    )
-                    return
-                except Exception as e:
-                    self.ADapi.log(
-                        f"agent_gateway '{name}' failed ({e}). Sending the critical notification without it.",
-                        level = 'WARNING'
-                    )
-        if self.notify_app is None:
-            self.ADapi.log(f"No notify app: critical notification not sent: {message}", level = 'WARNING')
-            return
-        self.notify_app.send_notification(**kwargs)
+                return
+            except Exception as e:
+                self.ADapi.log(f"agent_gateway '{name}' failed ({e}). Using '{default}' for {kind}.", level = 'WARNING')
+                cancel_timer_handler(ADapi = self.ADapi, handler = self._agent_requests[request_id]['safety'], name = 'agent_gateway')
+        self._agent_decision({'request_id': request_id, 'decision': default, 'extra': {}})
+
+    def _agent_decision(self, kwargs) -> None:
+        pending = self._agent_requests.pop(kwargs.get('request_id'), None)
+        if pending is None:
+            return      # answered already (a second callback, or the safety timer after the answer)
+        if pending['safety'] is not None:
+            cancel_timer_handler(ADapi = self.ADapi, handler = pending['safety'], name = 'agent_gateway')
+        decision = kwargs.get('decision')
+        if decision not in pending['choices']:
+            decision = pending['default']
+        pending['on_decision'](decision, kwargs.get('extra') or {}, **pending['kwargs'])
 
     def _start_new_month(self, month: int) -> None:
         """ Back to the configured max kWh goal of `month` and empty top-3 hours. """

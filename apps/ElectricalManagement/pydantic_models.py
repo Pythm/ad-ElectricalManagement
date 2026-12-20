@@ -49,7 +49,7 @@ class ElectricalManagementConfig(BaseModel):
     main_namespace: str = 'default'
     notify_app: str | None = None
     notify_receiver: List[str] = Field(default_factory=list)
-    # Critical notifications are handed to this app (an agent gateway, its own app like notify_app).
+    # Decisions that need an agent are asked from this app (an agent gateway, its own app like notify_app).
     agent_gateway: str | None = None
     home_name: str = 'home'
     json_path: str | None = None
