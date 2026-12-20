@@ -600,6 +600,7 @@ class Charger:
         self.checkCharging_handler = self.ADapi.run_in(self._check_that_charging_started, 60)
 
         self.charging_scheduler.markAsCharging(self.connected_vehicle.vehicle_id)
+        self._note_start_sent()
         self._send_start_command()
 
     def stopCharging(self, force_stop:bool = False) -> None:
@@ -615,6 +616,13 @@ class Charger:
             self.checkCharging_handler = self.ADapi.run_in(self._check_that_charging_stopped, 60)
         if is_charging or self.SEND_STOP_WHEN_NOT_CHARGING:
             self._send_stop_command()
+
+    def _note_start_sent(self, car = None) -> None:
+        """ Tells the car a start command goes out (charge error watch, Car.note_start_sent). """
+
+        car = car if car is not None else self.connected_vehicle
+        if car is not None:
+            car.note_start_sent()
 
     def _send_start_command(self) -> None:
         """ Sends the command that starts charging. Override in child classes. """
@@ -644,6 +652,7 @@ class Charger:
         # whose integration reports 'unavailable'/'unknown'.
         if not state in ('Charging', 'Complete', 'Disconnected'):
             self.checkCharging_handler = self.ADapi.run_in(self._check_that_charging_started, 60)
+            self._note_start_sent()
             self._send_start_command()
 
     def _check_that_charging_stopped(self, kwargs) -> None:
@@ -1615,6 +1624,7 @@ class Easee(Charger):
             # Deliberately no UNAVAIL filter here (see Charger._check_that_charging_started).
             if not state in ('Charging', 'Complete', 'Disconnected'):
                 self.checkCharging_handler = self.ADapi.run_in(self._check_that_charging_started, 60)
+                self._note_start_sent()
                 self._send_start_command()
             return
 
@@ -1626,6 +1636,7 @@ class Easee(Charger):
             if self._ready_resend_count == EASEE_READY_RESENDS_AT_60S:
                 self._warn_still_ready_to_charge()
         self.checkCharging_handler = self.ADapi.run_in(self._check_that_charging_started, delay)
+        self._note_start_sent()
         self._send_start_command()
 
     def _warn_still_ready_to_charge(self) -> None:
@@ -2253,6 +2264,7 @@ class Audi_charger(Charger):
         self._command_retries = 0
         if intent == 'start':
             self.charging_scheduler.markAsCharging(self._vehicle_for_commands().vehicle_id)
+            self._note_start_sent(self._vehicle_for_commands())
             self._send_start_command()
         else:
             self._send_stop_command()
@@ -2286,6 +2298,7 @@ class Audi_charger(Charger):
                 level = 'INFO'
             )
             if intent == 'start':
+                self._note_start_sent(self._vehicle_for_commands())
                 self._send_start_command()
             else:
                 self._send_stop_command()

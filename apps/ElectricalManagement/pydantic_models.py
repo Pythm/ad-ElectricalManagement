@@ -20,6 +20,7 @@ KNOWN_OPTIONS = frozenset({
     'notify_overconsumption_also_when_away',
     'notify_overconsumption',
     'pause_charging',
+    'notify_charge_error',
 })
 
 
@@ -48,6 +49,8 @@ class ElectricalManagementConfig(BaseModel):
     main_namespace: str = 'default'
     notify_app: str | None = None
     notify_receiver: List[str] = Field(default_factory=list)
+    # Critical notifications are handed to this app (an agent gateway, its own app like notify_app).
+    agent_gateway: str | None = None
     home_name: str = 'home'
     json_path: str | None = None
 
@@ -270,6 +273,7 @@ class CarOptions(BaseModel):
     wake_when_stale: bool = True
     unlink_grace_minutes: float = Field(default = 0, allow_inf_nan = False)
     refresh_when_due_minutes: float = Field(default = 10, allow_inf_nan = False)
+    charge_error_minutes: float = Field(default = 30, gt = 0, allow_inf_nan = False)
 
 class ChargingQueueItem(BaseModel):
     vehicle_id: str

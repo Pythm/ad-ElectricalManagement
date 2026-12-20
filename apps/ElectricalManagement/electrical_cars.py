@@ -15,6 +15,15 @@ STALE_DATA_MINUTES = 12
 # Minutes between two data refreshes of a car that is due to charge but gives no usable charging state
 # (Tesla_car.refresh_when_due, and the NoPower wake-up in the per-minute queue check).
 DEFAULT_REFRESH_WHEN_DUE_MINUTES = 10
+# Charge error (option `notify_charge_error`): minutes of unanswered start commands before the car is
+# reported as not charging. Longer than two Tesla data fetches (~11 min each). Car key charge_error_minutes.
+DEFAULT_CHARGE_ERROR_MINUTES = 30
+# A pause in the start commands longer than this means the app stopped trying (no charging time, kWh cap,
+# a car on NoPower): the wait starts over. Above the Easee resume back-off (10 min).
+CHARGE_ERROR_START_GAP_MINUTES = 15
+# The notification is only sent while the app is still trying: the latest start command is at most this old.
+# A car that the app stopped starting (charging time over, kWh cap) is not reported.
+CHARGE_ERROR_ACTIVE_MINUTES = 2
 
 class Car:
     """ Car parent class
@@ -37,6 +46,8 @@ class Car:
         refresh_when_due_minutes (`tesla` entries only, the others use 0): number, default 10. A car
         that is due to charge now but reports no charging state (None / unknown / unavailable) gets a
         force data update at most once per this many minutes (Tesla_car.refresh_when_due). 0 = off.
+        charge_error_minutes (every car entry): number, default 30. With the option `notify_charge_error`,
+        minutes of unanswered start commands before the car is reported as not charging (charge_error_check).
     """
     def __init__(self, api,
         namespace:str,
@@ -59,6 +70,11 @@ class Car:
         self._completion_deferred = False   # charger completed while the car still reported an unfinished charge
         self.refresh_when_due_minutes:float = max(0.0, float(refresh_when_due_minutes or 0))
         self._last_due_refresh = None       # time of the last refresh allowed by due_refresh_allowed
+        # Charge error watch (charge_error_check). Set by the main app from the car's YAML entry.
+        self.charge_error_minutes:float = DEFAULT_CHARGE_ERROR_MINUTES
+        self._start_first = None            # first start command of the current unanswered run
+        self._start_last = None             # latest start command
+        self._charge_error_sent = False     # one notification until the car charges, completes or is unplugged
 
         self.vehicle_id = vehicle_id
         self.carName = carName
@@ -429,6 +445,84 @@ class Car:
     def refresh_when_due(self) -> None:
         """ Runs every minute from the car's own charger. Only a Tesla refreshes (Tesla_car). """
         pass
+
+    def note_start_sent(self) -> None:
+        """ A charger sent a start command for this car (startCharging and the start/resume loops).
+            Starts the charge error wait on the first command, or again after a pause longer than
+            CHARGE_ERROR_START_GAP_MINUTES (the app had stopped trying). """
+
+        now = self.ADapi.datetime(aware = True)
+        if (
+            self._start_first is None
+            or self._start_last is None
+            or (now - self._start_last) > timedelta(minutes = CHARGE_ERROR_START_GAP_MINUTES)
+        ):
+            self._start_first = now
+        self._start_last = now
+
+    def _clear_charge_error_wait(self, allow_new_notification:bool) -> None:
+        self._start_first = None
+        self._start_last = None
+        if allow_new_notification:
+            self._charge_error_sent = False
+
+    def charge_error_check(self) -> Optional[dict]:
+        """ Runs every minute when the option `notify_charge_error` is on. Returns the facts for ONE
+            notification when the app has sent start commands without a pause for charge_error_minutes
+            and the car still does not charge, else None. The latest start command must be at most
+            CHARGE_ERROR_ACTIVE_MINUTES old (the app is still trying).
+
+            Not charging must be certain: the car is linked, home and plugged in, neither the car nor its
+            charger reports Charging, Complete or Disconnected, and a car with a data_last_update_time
+            sensor has sent new data after the first start command that is less than STALE_DATA_MINUTES
+            old (a car without that sensor is judged on the time alone). Charging, Complete or a cable out
+            ends the wait and allows a new notification later; a pause in the start commands only ends
+            the wait. """
+
+        first = self._start_first
+        if first is None:
+            return None
+        charger = self.connected_charger
+        if charger is None or self.isAway() or not self.isConnected():
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        car_state = self.getCarChargerState()
+        charger_state = charger.getChargingState()
+        if car_state == 'Disconnected' and self.external_charger_holds_car():
+            car_state = charger_state
+        if 'Charging' in (car_state, charger_state) or 'Complete' in (car_state, charger_state):
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        if 'Disconnected' in (car_state, charger_state):
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        now = self.ADapi.datetime(aware = True)
+        if now - self._start_last > timedelta(minutes = CHARGE_ERROR_START_GAP_MINUTES):
+            self._clear_charge_error_wait(allow_new_notification = False)
+            return None
+        if self._charge_error_sent:
+            return None
+        if now - first < timedelta(minutes = self.charge_error_minutes):
+            return None
+        if now - self._start_last > timedelta(minutes = CHARGE_ERROR_ACTIVE_MINUTES):
+            return None
+        if self.car_data.data_last_update_time and not (self.data_updated_since(first) and self.recentlyUpdated()):
+            return None
+
+        self._charge_error_sent = True
+        soc = None
+        if self.car_data.battery_sensor:
+            soc = to_float_or_none(self.ADapi.get_state(self.car_data.battery_sensor, namespace = self.namespace))
+        return {
+            'car': self.carName,
+            'charger': charger.charger,
+            'car_state': car_state,
+            'charger_state': charger_state,
+            'minutes_trying': int((now - first).total_seconds() // 60),
+            'battery_soc': soc,
+            'kWh_to_charge': self.car_data.kWh_remain_to_charge,
+            'finish_by_hour': self.finish_by_hour,
+        }
 
     def dontStopMeNow(self) -> bool:
         """ Returns true if charger should not or can not be stopped.

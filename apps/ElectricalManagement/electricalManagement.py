@@ -40,11 +40,12 @@ from utils import (
     floor_even,
     to_float_or_none,
     ModeTranslations,
-    UNAVAIL
+    UNAVAIL,
+    critical_notification_data,
 )
 from registry import Registry
 from scheduler import Scheduler
-from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES, DEFAULT_REFRESH_WHEN_DUE_MINUTES
+from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES, DEFAULT_REFRESH_WHEN_DUE_MINUTES, DEFAULT_CHARGE_ERROR_MINUTES
 from electrical_chargers import Charger, Tesla_charger, Audi_charger, Easee, Onboard_charger, DEFAULT_LINK_MAX_ROUNDS
 from electrical_heater import Heater, Climate, On_off_switch, ClimateCommanderHeater
 from guest import DEFAULT_GUEST_REMOVE_AFTER_MINUTES, DEFAULT_GUEST_RESUME_MINUTES
@@ -305,7 +306,8 @@ def set_validated(ADapi, block, key: str, value) -> bool:
 
 
 def car_option(ADapi, cfg: dict, car_name: str, key: str, default):
-    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`, `refresh_when_due_minutes`), checked against CarOptions.
+    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`, `refresh_when_due_minutes`,
+        `charge_error_minutes`), checked against CarOptions.
         A missing or empty key gives the default. A value that is not valid gives an ERROR naming the
         key, and the default is used: bool() read the string "false" as true, and float() of a
         non-number stopped the app at startup. """
@@ -419,6 +421,7 @@ class ElectricalUsage(ad.ADBase):
         self.notify_overconsumption_when_away: bool = 'notify_overconsumption_also_when_away' in opts
         self.notify_overconsumption: bool = 'notify_overconsumption' in opts or self.notify_overconsumption_when_away
         self.pause_charging: bool = 'pause_charging' in opts
+        self.notify_charge_error: bool = 'notify_charge_error' in opts
 
         # +0.01 epsilon: keeps "x < max - buffer" strict when sensors report exactly the limit.
         self.buffer = self.cfg.buffer + 0.01
@@ -471,6 +474,9 @@ class ElectricalUsage(ad.ADBase):
                 )
         else:
             self.notify_app = Notify_Mobiles(self.ADapi, self.HASS_namespace)
+
+        # Critical notifications are handed to this app (an agent gateway) when it is configured; see _send_critical.
+        self.agent_gateway_name = self.cfg.agent_gateway
 
         self.home_name = self.cfg.home_name
 
@@ -735,6 +741,7 @@ class ElectricalUsage(ad.ADBase):
                 unlink_grace_minutes = car_option(self.ADapi, cfg, carName, 'unlink_grace_minutes', STALE_DATA_MINUTES),
                 refresh_when_due_minutes = car_option(self.ADapi, cfg, carName, 'refresh_when_due_minutes', DEFAULT_REFRESH_WHEN_DUE_MINUTES),
             )
+            tesla_car.charge_error_minutes = car_option(self.ADapi, cfg, carName, 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[tesla_car.vehicle_id] = tesla_car
             if tesla_car.vehicle_id == carName:
                 self._vehicle_id_missing = True
@@ -818,6 +825,7 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, carName, 'wake_when_stale', True), # config only, see Car docstring
             )
+            audi_car.charge_error_minutes = car_option(self.ADapi, cfg, carName, 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[audi_car.vehicle_id] = audi_car
 
             # The charger reads its own copy of the config: the car merge above wrote the plug
@@ -900,6 +908,7 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, cfg['carName'], 'wake_when_stale', True), # config only, see Car docstring
             )
+            car.charge_error_minutes = car_option(self.ADapi, cfg, cfg['carName'], 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[cfg['carName']] = car
 
             persisted_charger = self._persistence.charger.get(cfg['carName'])
@@ -1605,7 +1614,8 @@ class ElectricalUsage(ad.ADBase):
 
     def _check_unlinked_chargers(self, kwargs = None) -> None:
         """ Every minute: chargers that can charge with no car linked check for that, and a Tesla's own
-            charger links its car back and asks it for data when it is due with no charging state. """
+            charger links its car back and asks it for data when it is due with no charging state.
+            Then the charge error watch (option `notify_charge_error`). """
 
         for charger in self.all_chargers():
             # One charger that fails must not stop the other chargers or the kWh check.
@@ -1613,6 +1623,82 @@ class ElectricalUsage(ad.ADBase):
                 charger.check_unlinked()
             except Exception as e:
                 self.ADapi.log(f"{charger.charger} could not check for a missing car link: {e}", level = 'ERROR')
+        self._check_charge_errors()
+
+    def _check_charge_errors(self) -> None:
+        """ Option `notify_charge_error`: one critical notification per car that the app keeps trying to
+            start but that does not charge (Car.charge_error_check). Guest cars are left out. """
+
+        if not self.notify_charge_error:
+            return
+        for car in list(self.all_cars()):
+            if getattr(car, 'is_guest', False):
+                continue
+            try:
+                facts = car.charge_error_check()
+            except Exception as e:
+                self.ADapi.log(f"{car.carName} could not check for a charge error: {e}", level = 'ERROR')
+                continue
+            if facts:
+                self._notify_charge_error(facts)
+
+    def _notify_charge_error(self, facts:dict) -> None:
+        state = facts['car_state'] or facts['charger_state']
+        message = (
+            f"{facts['car']} is not charging. Charging was started {facts['minutes_trying']} minutes ago, "
+            f"but the car still reports {state}. Try to unplug the cable and plug it in again."
+        )
+        self.ADapi.log(message, level = 'WARNING')
+        self._send_critical(
+            message = message,
+            message_title = "Charging error",
+            kind = 'charge_error',
+            context = facts,
+        )
+
+    def _send_critical(self, message:str, message_title:str, kind:str, context:dict) -> None:
+        """ Sends a critical notification (it rings through silent mode) to notify_receiver.
+
+            With `agent_gateway` set and that app running, the notification is handed to the gateway's
+            send_critical(...) together with this app's notify_app. The gateway decides whether to send it
+            as it is, changed, as a normal notification, or not at all, and sends it itself with that
+            notify_app when its agent does not answer in time (the gateway's own timeout, 15 min in the
+            owner's rule). Without a gateway, or when the app is not running, it is sent here at once. """
+
+        kwargs = dict(
+            message = message,
+            message_title = message_title,
+            message_recipient = list(self.recipients or []),
+            also_if_not_home = False,
+            data = critical_notification_data(),
+        )
+        name = getattr(self, 'agent_gateway_name', None)
+        if name:
+            gateway = self.ADapi.get_app(name)
+            if gateway is None:
+                self.ADapi.log(
+                    f"agent_gateway '{name}' is not running. Sending the critical notification without it.",
+                    level = 'WARNING'
+                )
+            else:
+                try:
+                    gateway.send_critical(
+                        source = self.name,
+                        kind = kind,
+                        context = context,
+                        notify_app = self.notify_app,
+                        **kwargs
+                    )
+                    return
+                except Exception as e:
+                    self.ADapi.log(
+                        f"agent_gateway '{name}' failed ({e}). Sending the critical notification without it.",
+                        level = 'WARNING'
+                    )
+        if self.notify_app is None:
+            self.ADapi.log(f"No notify app: critical notification not sent: {message}", level = 'WARNING')
+            return
+        self.notify_app.send_notification(**kwargs)
 
     def _start_new_month(self, month: int) -> None:
         """ Back to the configured max kWh goal of `month` and empty top-3 hours. """

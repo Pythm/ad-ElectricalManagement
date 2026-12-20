@@ -36,6 +36,8 @@ Nothing to do in the configuration. Things that behave differently:
 - **A Tesla paused on the Easee keeps its charge plan when it reports its cable out.** When the Easee pauses a Tesla, the car can unlock its charge port and report `Disconnected` for a few minutes while the cable is still in. The per-minute check took that as the end of the session: the plan was removed and the car was not planned again, so it did not charge until the next cable event or new prices. Now, while the Easee it is linked to reads `awaiting_start`, `ready_to_charge` or `charging`, the Easee decides: the plan stays, the car counts as plugged in, and an Easee that is charging can be paused when the hourly kWh cap is reached. A car that really left is still found by the `unlink_grace_minutes` check and the Easee's own `disconnected` handling. Cars that are not Teslas are not changed.
 - **A Tesla that matches its Easee again after a mismatch is planned again if it lost its plan** and still needs charge (not for `charge_only_on_solar` or solar charging). This happens when the `unlink_grace_minutes` wait ends with the link kept.
 - **A `climate:` without a room reading keeps the table setpoint.** Only `indoor_sensor_temp` lowers the setpoint when the room is above `target_indoor_temp`. Before, with no `indoor_sensor_temp` (or when it gave no number) the climate's own `current_temperature` was used, which on a floor-heating thermostat is the floor sensor: the setpoint flipped half a degree up and down every heating cycle and cancelled part of the table's offsets in cold weather. The climate's own reading is still used for the window notifications.
+- **New option `notify_charge_error`** (off unless added under `options`): a critical notification when a car does not start charging. It is sent when the app has sent start commands for `charge_error_minutes` (default 30, optional on every car entry) and the car is still not charging, while it is home with the cable in. A car that reports when its data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command, so old data never triggers it. One notification per failure; after the car charges, completes or is unplugged, a new failure is reported again. The retries are the same as before. See [Charge error notification](#-charge-error-notification).
+- **New optional `agent_gateway`** (an app name, like `notify_app`): critical notifications are handed to that app, which decides whether to send, skip or change them. Without the key, or when the app is not running, they are sent at once as before.
 - **Log**: `Consumption last hour ...` and `Accumulated kWh was unavailable ...` are DEBUG lines now.
 
 ### **v1.0.5** – behaviour changes (action needed: add `power:` to every heater)
@@ -361,6 +363,26 @@ def send_notification(self, **kwargs) -> None:
 
 If you use your own app the notify_overconsumption will only notify you when home. To also receive notifications when away use `notify_overconsumption_also_when_away`
 
+#### 🚨 Charge error notification
+
+Add `notify_charge_error` under `options` to get a **critical** notification (it rings through silent mode and Do Not Disturb) when a car that should charge does not start. The app keeps sending start commands as before; when the car has still not started after `charge_error_minutes` (default 30) of start commands, while it is home with the cable in, `notify_receiver` gets *"<car> is not charging ... Try to unplug the cable and plug it in again."* Cars that report when their data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command. One notification per failure. A pause in the start commands (the charging time ended, the hourly cap is reached) sends nothing. Guest cars are left out.
+
+```yaml
+  options:
+    - notify_charge_error
+  tesla:
+    - car: nameOfCar
+      charge_error_minutes: 30   # optional, every car entry; at least two data updates of the car
+```
+
+The critical keys are added to `data` for the Home Assistant Companion app: `push` with `interruption-level: critical` and a critical sound (iOS; the app must be allowed to send critical alerts), and `ttl: 0`, `priority: high`, `channel: alarm_stream` (Android). Your own `notify_app` receives them in `data` and must pass `data` on to the notify service.
+
+**Agent gateway (optional).** With `agent_gateway: <app name>` a critical notification is handed to that app, the same way `notify_app` is used: the app calls `send_critical(**kwargs)` on it with the `send_notification` kwargs (`message`, `message_title`, `message_recipient`, `also_if_not_home`, `data` with the critical keys) plus `source` (this app's name), `kind` (`charge_error`), `context` (the car facts: car, charger, states, minutes trying, battery level, kWh to charge, finish-by hour) and `notify_app` (this app's notify app). The gateway decides whether to send it as it is, changed, as a normal notification or not at all, sends it with that `notify_app`, and sends it as it is when its agent does not answer in time. When the named app is not running, or the call fails, the notification is sent at once with a WARNING. Put the gateway app in `dependencies`.
+
+```yaml
+  agent_gateway: agent_gateway          # optional, the name of the gateway app
+```
+
 ---
 
 ### 🌤️ Weather Sensors
@@ -547,6 +569,7 @@ Input the name of your Tesla using the `car` option. Check logs for any errors a
       wake_when_stale: true  # optional; false: never send WAKE_UP for stale data
       unlink_grace_minutes: 12  # optional; minutes before a Tesla on an Easee is unlinked on a state mismatch, 0 = at once
       refresh_when_due_minutes: 10  # optional; minutes between force data updates of a Tesla that is in its charging time but reports no charging state, 0 = off
+      charge_error_minutes: 30  # optional; with option notify_charge_error, minutes of start commands before a car that does not charge is reported
 ```
 
 ---

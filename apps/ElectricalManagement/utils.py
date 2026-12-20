@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -170,3 +171,22 @@ def floor_even(n: float) -> int:
 class ModeTranslations:
     fire: str = "fire"
     false_alarm: str = "false-alarm"
+
+
+# Home Assistant Companion app keys for a critical notification (rings through silent mode / Do Not Disturb).
+# iOS reads `push`; Android reads `ttl`/`priority`/`channel`; each platform ignores the other's keys.
+# https://companion.home-assistant.io/docs/notifications/critical-notifications/
+CRITICAL_NOTIFICATION_DATA = {
+    'push': {
+        'sound': {'name': 'default', 'critical': 1, 'volume': 1.0},
+        'interruption-level': 'critical',
+    },
+    'ttl': 0,
+    'priority': 'high',
+    'channel': 'alarm_stream',
+}
+
+
+def critical_notification_data() -> dict:
+    """ A fresh copy of CRITICAL_NOTIFICATION_DATA for the `data` of one notification. """
+    return copy.deepcopy(CRITICAL_NOTIFICATION_DATA)
