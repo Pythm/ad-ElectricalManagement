@@ -5,6 +5,8 @@
 
 > 🤖 **Notes for the assistant:** [LLM.md](LLM.md) has the config schema, the questions to ask and the config check for this app.
 
+> ☕ **Free to use, not free to make.** If this app is useful to you, a small [donation](https://github.com/sponsors/Pythm) helps cover the costs and keeps me maintaining and developing it.
+
 The purpose of this Appdaemon app is to help reduce your electricity bill by:
 
 - Automating charging times for electric vehicles (EVs), so they charge when electricity rates are lower.
