@@ -40,6 +40,7 @@ Nothing to do in the configuration. Things that behave differently:
 - **A `climate:` without a room reading keeps the table setpoint.** Only `indoor_sensor_temp` lowers the setpoint when the room is above `target_indoor_temp`. Before, with no `indoor_sensor_temp` (or when it gave no number) the climate's own `current_temperature` was used, which on a floor-heating thermostat is the floor sensor: the setpoint flipped half a degree up and down every heating cycle and cancelled part of the table's offsets in cold weather. The climate's own reading is still used for the window notifications.
 - **New option `notify_charge_error`** (off unless added under `options`): a critical notification when a car does not start charging. It is sent when the app has sent start commands for `charge_error_minutes` (default 30, optional on every car entry) and the car is still not charging, while it is home with the cable in. A car that reports when its data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command, so old data never triggers it. One notification per failure; after the car charges, completes or is unplugged, a new failure is reported again. The retries are the same as before. See [Charge error notification](#-charge-error-notification).
 - **New optional `agent_gateway`** (the name of an [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) app, used like `notify_app`): decisions that can use an AI agent are asked from that app. For now only the charge error notification: send it critical, as a normal notification, or skip it. All other notifications go straight to `notify_app` as before. Without the key, or when the app is not running, the default is used at once.
+- **Some notifications no longer come in the night** when `notify_app` is `notify_mobiles` 0.4.0 or later from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps). A new charge plan and a finished program on a switch wait until the night ends. The raised max kWh is sent in the daytime. The program notification can be changed per switch with the new optional `program_finished`. Without `notify_app`, or with an older or your own notify app, they are sent at once as before. See [When a notification is sent](#when-a-notification-is-sent).
 - **Log**: `Consumption last hour ...` and `Accumulated kWh was unavailable ...` are DEBUG lines now.
 
 ### **v1.0.5** – behaviour changes (action needed: add `power:` to every heater)
@@ -343,7 +344,7 @@ Running multiple ElectricalManagement instances? Configure a home_name so you kn
 > [!TIP]  
 > Long press notifications for options
 
-You can also configure `electricalManagement` to use your own Notification app instead with `notify_app`. You'll need to have a function in your app to receive. App sends one call with kwargs: message, message_title, message_recipient, and also_if_not_home. Data might contain tag to replace old notifications. More kwargs can be added later or on request.
+You can also configure `electricalManagement` to use your own Notification app instead with `notify_app`. You'll need to have a function in your app to receive. App sends one call with kwargs: message, message_title, message_recipient, and also_if_not_home. Data might contain tag to replace old notifications. Some notifications also have `deliver`, `critical`, `only_when_away`, `wait_until_home` or `max_wait_hours`, which your app can use or ignore. More kwargs can be added later or on request, so keep `**kwargs` in the function.
 
 ```python
 def send_notification(self, **kwargs) -> None:
@@ -365,6 +366,19 @@ def send_notification(self, **kwargs) -> None:
 
 If you use your own app the notify_overconsumption will only notify you when home. To also receive notifications when away use `notify_overconsumption_also_when_away`
 
+##### When a notification is sent
+
+With `notify_app` set to `notify_mobiles` 0.4.0 or later, these notifications do not come in the night. `notify_mobiles` decides when the night ends and when the daytime starts (`daytime_start`).
+
+| Notification | Sent |
+|---|---|
+| New or changed charge plan | not in the night, but when it ends |
+| Program finished on a switch | not in the night, but when it ends. Can be changed with [`program_finished`](#notify-when-a-program-is-finished-dryer-washing-machine) |
+| Max kWh usage raised | in the daytime |
+| All others | at once |
+
+A newer charge plan replaces the one that waits. The built-in notifications (no `notify_app`) are always sent at once.
+
 #### 🚨 Charge error notification
 
 Add `notify_charge_error` under `options` to get a **critical** notification (it rings through silent mode and Do Not Disturb) when a car that should charge does not start. The app keeps sending start commands as before; when the car has still not started after `charge_error_minutes` (default 30) of start commands, while it is home with the cable in, `notify_receiver` gets *"<car> is not charging ... Try to unplug the cable and plug it in again."* Cars that report when their data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command. One notification per failure. A pause in the start commands (the charging time ended, the hourly cap is reached) sends nothing. Guest cars are left out.
@@ -377,7 +391,7 @@ Add `notify_charge_error` under `options` to get a **critical** notification (it
       charge_error_minutes: 30   # optional, every car entry; at least two data updates of the car
 ```
 
-The critical keys are added to `data` for the Home Assistant Companion app: `push` with `interruption-level: critical` and a critical sound (iOS; the app must be allowed to send critical alerts), and `ttl: 0`, `priority: high`, `channel: alarm_stream` (Android). Your own `notify_app` receives them in `data` and must pass `data` on to the notify service.
+The critical keys are added to `data` for the Home Assistant Companion app: `push` with `interruption-level: critical` and a critical sound (iOS; the app must be allowed to send critical alerts), and `ttl: 0`, `priority: high`, `channel: alarm_stream` (Android). Your own `notify_app` receives them in `data` and must pass `data` on to the notify service. It also gets `critical=True`.
 
 **Agent gateway (optional).** With `agent_gateway: <app name>` the app asks that app, [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway), (used like `notify_app`) to decide, where a decision can use an AI agent. Everything else, including all other notifications, works as before without it. The app calls `request(source, kind, context, choices, default, callback)` on the gateway: for a charge error `kind` is `charge_error`, `choices` are `notify_critical`, `notify_normal` and `skip`, `default` is `notify_critical`, and `context` holds the car facts (car, charger, states, minutes trying, battery level, kWh to charge, finish-by hour) and the proposed `message`. The gateway calls `callback(decision, extra)` once; `extra` may hold a new `message` and a `reason`. This app then acts itself: it sends with its own `notify_app`, or logs the skip. A decision that was not offered counts as the default. When the named app is not running or `request` fails, the default is used at once with a WARNING; when the gateway never calls back, the default is used after 20 minutes. Put the gateway app in `dependencies`.
 
@@ -885,10 +899,34 @@ The appliance counts as running when the power has been above `start_threshold` 
 |---|---|---|
 | `notify_when_finished` | `false` | Turns the function on. |
 | `notify_title` / `notify_message` | switch entity id / `Consumption finished` | Own notification text. `{name}` is replaced with the friendly name of the switch and `{heater}` with its entity id. An empty string (`''`) goes back to the default. |
+| `program_finished` | see below | When and to whom the notification is sent. |
 | `turn_off_after` / `turn_off_before` | `22:00:00` / `07:00:00` | Window for the automatic turn-off. Both are needed for the turn-off; the notification works without them. |
 | `start_threshold` / `stop_threshold` | `100` / `15` | Watts. |
 | `start_duration` / `stop_duration` | `30` / `30` | Seconds the power must stay above / below the threshold. Raise `stop_duration` for appliances with long low-power phases. |
 | `turn_back_on_after` | `60` | Seconds until the switch is turned on again after the app turned it off (a power cycle); inside a save period, when the save period ends. `0` never turns it on again; it stays off until someone turns it on, also across an AppDaemon reload. |
+
+`program_finished` needs `notify_app` with `notify_mobiles` 0.4.0 or later. This example also notifies in the night, and keeps the message for a person who is away until they are home:
+
+```yaml
+  heater_switches:
+    - switch: switch.dryer
+      power: 1000
+      consumptionSensor: sensor.dryer_electric_consumption_w
+      notify_when_finished: true
+      program_finished:
+        deliver: now
+        also_if_not_home: false
+        wait_until_home: true
+        max_wait_hours: 24
+```
+
+| Key in `program_finished` | Default | Description |
+|---|---|---|
+| `deliver` | `morning` | `now` sends at once. `morning` does not send in the night, but when it ends. `daytime` sends only in the daytime. |
+| `also_if_not_home` | `true` | `false` sends only to people who are home. |
+| `only_when_away` | `false` | `true` sends only to people who are away. |
+| `wait_until_home` | `false` | `true` keeps the message for a person who is away until they are home. Needs `also_if_not_home: false`. |
+| `max_wait_hours` | set in `notify_mobiles` | How long a message waits for a person to come home. `0` is no limit. |
 
 These keys follow the YAML at every start: a key you remove goes back to the default in the table, so removing `notify_when_finished` turns it off. Switches that control a hot-water boiler leave `notify_when_finished` off.
 

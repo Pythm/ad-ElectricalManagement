@@ -6,8 +6,8 @@ from datetime import datetime, time, timedelta
 import os
 import time as time_module
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, conlist, conint, field_validator
+from typing import Any, Callable, Dict, List, Literal, Optional, Union
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, conlist, conint, field_validator, model_validator
 
 # WattSlot/Decision live in utils.py; re-exported here so existing
 # `from pydantic_models import WattSlot, Decision` keeps working.
@@ -149,6 +149,35 @@ class PeakHour(BaseModel):
 class WeatherData(BaseModel):
     out_temp: float = 10.0
 
+class ProgramFinishedDelivery(BaseModel):
+    """ `program_finished` on a heater_switches entry: when and to whom the 'program finished' notification
+        is sent. The keys have the names and meaning of the `send_notification` keys of notify_mobiles. """
+
+    deliver: Literal['now', 'morning', 'daytime'] = 'morning'
+    also_if_not_home: bool = True
+    only_when_away: bool = False
+    wait_until_home: bool = False
+    max_wait_hours: Optional[float] = Field(default = None, ge = 0, allow_inf_nan = False)   # None: the notify app's own
+
+    @model_validator(mode='before')
+    @classmethod
+    def _null_means_default(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: val for key, val in value.items() if val is not None}
+        return value
+
+    def send_kwargs(self) -> Dict[str, Any]:
+        """ The keys for send_notification; the last three only when they are used. """
+        kwargs: Dict[str, Any] = {'also_if_not_home': self.also_if_not_home, 'deliver': self.deliver}
+        if self.only_when_away:
+            kwargs['only_when_away'] = True
+        if self.wait_until_home:
+            kwargs['wait_until_home'] = True
+        if self.max_wait_hours is not None:
+            kwargs['max_wait_hours'] = self.max_wait_hours
+        return kwargs
+
+
 class HeaterBlock(BaseModel):
     heater: str | None = None
     cc_app: str | None = None   # name of the ClimateCommander app that controls this climate
@@ -187,6 +216,7 @@ class HeaterBlock(BaseModel):
     notify_when_finished: bool = False
     notify_title: Optional[str] = None      # None: the switch entity id
     notify_message: Optional[str] = None    # None: 'Consumption finished'
+    program_finished: ProgramFinishedDelivery = Field(default_factory=ProgramFinishedDelivery)
     start_threshold: float = 100
     stop_threshold: float = 15
     start_duration: int = 30

@@ -583,5 +583,6 @@ class Scheduler:
                 message_title = "🔋 Charge Queue",
                 message_recipient = self.recipients,
                 also_if_not_home = True,
+                deliver = 'morning',
                 data = {"tag": "chargequeue"},
             )

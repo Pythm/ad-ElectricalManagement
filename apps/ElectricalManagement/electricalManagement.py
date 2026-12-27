@@ -1677,12 +1677,15 @@ class ElectricalUsage(ad.ADBase):
         if self.notify_app is None:
             self.ADapi.log(f"No notify app: charge error notification not sent: {text}", level = 'WARNING')
             return
+        critical = decision == 'notify_critical'
         self.notify_app.send_notification(
             message = text,
             message_title = "Charging error",
             message_recipient = list(self.recipients or []),
             also_if_not_home = False,
-            data = critical_notification_data() if decision == 'notify_critical' else {'clickAction': 'noAction'},
+            # The payload is sent as well: a notify app that does not know `critical` still gets it.
+            data = critical_notification_data() if critical else {'clickAction': 'noAction'},
+            **({'critical': True} if critical else {}),
         )
 
     def _ask_agent(self, kind:str, context:dict, choices:list, default:str, on_decision, **kwargs) -> None:
@@ -2864,6 +2867,7 @@ class ElectricalUsage(ad.ADBase):
                 message_title = "⚡Max kWh usage raised",
                 message_recipient = self.recipients,
                 also_if_not_home = True,
+                deliver = 'daytime',
                 data = {'tag': 'max_kwh_raised'}
             )
         except Exception as e:
@@ -3087,7 +3091,8 @@ class Notify_Mobiles:
 
 
     def send_notification(self, **kwargs) -> None:
-        """ Sends notification to recipients via Home Assistant notification.
+        """ Sends notification to recipients via Home Assistant notification, always at once: the keys that
+            need a notify app (also_if_not_home, deliver, critical, only_when_away, ...) are ignored.
         """
         message:str = kwargs['message']
         message_title:str = kwargs.get('message_title', 'Home Assistant')

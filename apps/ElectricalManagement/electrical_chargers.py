@@ -2316,6 +2316,7 @@ class Audi_charger(Charger):
                 message_title = f"🚘Charging {self.charger}",
                 message_recipient = self.recipients,
                 also_if_not_home = True,
+                deliver = 'morning',
                 data = {'tag': 'charging' + str(self.charger)}
             )
         except Exception as e:

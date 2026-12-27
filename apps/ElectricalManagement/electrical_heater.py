@@ -1256,8 +1256,8 @@ class On_off_switch(Heater):
             message = texts['message'],
             message_title = texts['title'],
             message_recipient = self.heater_data.recipient,
-            also_if_not_home = True,
-            data = data
+            data = data,
+            **self.heater_data.program_finished.send_kwargs()
         )
 
     def _notify_event(self, event_name, data, **kwargs) -> None:
