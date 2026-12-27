@@ -1040,9 +1040,9 @@ class ElectricalUsage(ad.ADBase):
             if car.car_data.connected_charger_id:
                 charger = self.registry.get_charger(car.car_data.connected_charger_id)
                 if charger is not None:
-                    Registry.set_link(car, charger, startup = True)
+                    Registry.set_link(car, charger)
             else:
-                self._connect_car_and_charger(car, startup = True)
+                self._connect_car_and_charger(car)
 
     # --------------------------------------------------------------------------- #
     # Setup heaters and switches
@@ -1539,9 +1539,8 @@ class ElectricalUsage(ad.ADBase):
 
         return self.chargers.values()
 
-    def _connect_car_and_charger(self, car, startup:bool = False) -> None:
-        """ Finds charger that car is connected to. startup: called while the app starts; it only
-            selects the log line of the link (Registry._log_link). """
+    def _connect_car_and_charger(self, car) -> None:
+        """ Finds charger that car is connected to. """
 
         if car.isConnected():
             ChargingState = car.getCarChargerState()
@@ -1555,14 +1554,14 @@ class ElectricalUsage(ad.ADBase):
 
             elif ChargingState != 'Disconnected':
                 if car.onboard_charger is not None:
-                    Registry.set_link(car, car.onboard_charger, startup = startup)
+                    Registry.set_link(car, car.onboard_charger)
                 else:
                     for charger in self.all_chargers():
                         if (
                             charger.connected_vehicle is None
                             and charger._guest_car == car
                         ):
-                            Registry.set_link(car, charger, startup = startup)
+                            Registry.set_link(car, charger)
 
     def _get_new_prices(self, kwargs) -> None:
         """ Fetches new prices and finds charge time.

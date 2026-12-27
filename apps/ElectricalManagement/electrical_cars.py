@@ -859,15 +859,14 @@ class Tesla_car(Car):
             # Cloud data from a (sleeping) car can be old or wrong while the external charger is the
             # real sensor. Give the car time to report again before unlinking.
             if self._unlink_grace_handler is None or not self.ADapi.timer_running(self._unlink_grace_handler):
-                self.ADapi.log(f"State of {self.carName} is {new} not equal to charger {self.connected_charger.getChargingState()}. Waiting {self.unlink_grace_minutes:g} min before unlinking") ###
-                self.ADapi.log(f"{self.carName}: car {new}, raw {self.connected_charger.charger} status {self.ADapi.get_state(self.connected_charger.charger_data.charger_sensor, namespace = self.namespace)}") ###
+                self.ADapi.log(f"State of {self.carName} is {new} not equal to charger {self.connected_charger.getChargingState()}. Waiting {self.unlink_grace_minutes:g} min before unlinking")
                 self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched,
                     self.unlink_grace_minutes * 60,
                     charger = self.connected_charger
                 )
             return
 
-        self.ADapi.log(f"State of car is {new} not equal to charger: {self.connected_charger.getChargingState()}. Need to unlink") ###
+        self.ADapi.log(f"State of car is {new} not equal to charger: {self.connected_charger.getChargingState()}. Need to unlink")
         self._unlink_and_try_onboard()
 
     def check_paused_mismatch(self) -> None:
@@ -906,12 +905,10 @@ class Tesla_car(Car):
             attribute = 'charging_state'
         )
         if state is None or state in UNAVAIL:
-            self.ADapi.log(f"{self.carName}: grace period over, car state is {state}. Keeping link") ###
             return
         if state == 'Starting':
             state = 'Charging'
         if charger.compareChargingState(car_status = state):
-            self.ADapi.log(f"{self.carName}: grace period over, car reports {state} and matches charger. Keeping link") ###
             self._replan_if_plan_lost()
             return
         fresh_since = kwargs.get('fresh_since')
@@ -921,7 +918,7 @@ class Tesla_car(Car):
                 fresh_since = fresh_since
             )
             return
-        self.ADapi.log(f"State of car is {state} not equal to charger: {charger.getChargingState()} after grace period. Need to unlink") ###
+        self.ADapi.log(f"State of car is {state} not equal to charger: {charger.getChargingState()} after grace period. Need to unlink")
         self._unlink_and_try_onboard()
         if state == 'Charging' and self.connected_charger is not None and self.connected_charger is self.onboard_charger:
             # It charged on its own charger while it was linked elsewhere. Linking plans it, but an unchanged
@@ -951,7 +948,7 @@ class Tesla_car(Car):
         if self.charging_on_solar or self.charge_only_on_solar:
             return
         if self.kWhRemaining() > 0 and self.isConnected():
-            self.ADapi.log(f"{self.carName}: no charge plan after the car matched {getattr(self.connected_charger, 'charger', None)} again. Planning") ###
+            self.ADapi.log(f"{self.carName}: no charge plan after the car matched {getattr(self.connected_charger, 'charger', None)} again. Planning")
             self.findNewChargeTime()
 
     def _unlink_and_try_onboard(self) -> None:
@@ -1006,7 +1003,6 @@ class Tesla_car(Car):
             return
         if not self.due_refresh_allowed():
             return
-        self.ADapi.log(f"{self.carName}: due to charge but charging state is {charging_state}, link {getattr(self.connected_charger, 'charger', None)}. Asking the car for new data") ###
         self.wakeMeUp()
 
     def wakeMeUp(self) -> None:
