@@ -870,13 +870,33 @@ class Tesla_car(Car):
         self.ADapi.log(f"State of car is {new} not equal to charger: {self.connected_charger.getChargingState()}. Need to unlink") ###
         self._unlink_and_try_onboard()
 
+    def check_paused_mismatch(self) -> None:
+        """ Runs every minute (Tesla_charger.check_unlinked). The external charger stands paused while the car
+            says 'Charging' or 'Stopped': it may be on its own charger, with another car on the external one.
+            No event comes when the car reported before the charger was paused, so the grace period is started
+            here. It is not shortened by old data: see fresh_since in _unlink_if_still_mismatched. """
+
+        if self.unlink_grace_minutes <= 0 or not self.paused_on_external_charger():
+            return
+        if self._unlink_grace_handler is not None and self.ADapi.timer_running(self._unlink_grace_handler):
+            return
+        if self.getCarChargerState() not in ('Charging', 'Stopped'):
+            return
+        self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched,
+            self.unlink_grace_minutes * 60,
+            charger = self.connected_charger,
+            fresh_since = self.ADapi.datetime(aware = True)
+        )
+
     def _cancel_unlink_grace(self) -> None:
         if cancel_timer_handler(ADapi = self.ADapi, handler = self._unlink_grace_handler, name = self.carName):
             self._unlink_grace_handler = None
 
     def _unlink_if_still_mismatched(self, kwargs) -> None:
         """ Grace period over: unlink only if the same charger is still linked and the car's current
-            state still differs from it. A missing value (unavailable) is no evidence, so keep the link. """
+            state still differs from it. A missing value (unavailable) is no evidence, so keep the link.
+            fresh_since (check_paused_mismatch): the car must have sent data after that time, else its state
+            can be from before the pause, and it is read again in a minute. """
         self._unlink_grace_handler = None
         charger = kwargs.get('charger')
         if self.connected_charger is None or self.connected_charger is not charger:
@@ -894,8 +914,19 @@ class Tesla_car(Car):
             self.ADapi.log(f"{self.carName}: grace period over, car reports {state} and matches charger. Keeping link") ###
             self._replan_if_plan_lost()
             return
+        fresh_since = kwargs.get('fresh_since')
+        if fresh_since is not None and not self.data_updated_since(fresh_since):
+            self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched, 60,
+                charger = charger,
+                fresh_since = fresh_since
+            )
+            return
         self.ADapi.log(f"State of car is {state} not equal to charger: {charger.getChargingState()} after grace period. Need to unlink") ###
         self._unlink_and_try_onboard()
+        if state == 'Charging' and self.connected_charger is not None and self.connected_charger is self.onboard_charger:
+            # It charged on its own charger while it was linked elsewhere. Linking plans it, but an unchanged
+            # plan returns there without a stop. ChargingStarted stops it outside its charging time.
+            self.onboard_charger.ChargingStarted(None, None, None, None, {})
 
     def external_charger_holds_car(self) -> bool:
         """ A Tesla whose charging is paused by an external charger (Easee) unlocks its charge port and reports

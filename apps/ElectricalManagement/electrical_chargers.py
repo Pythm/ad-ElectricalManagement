@@ -939,7 +939,8 @@ class Tesla_charger(Charger):
             is on, it is home with the cable in, and its own sensor reports 'Stopped', 'Charging' or
             'Complete'. Cached state only: no command is sent and the car is not woken. 'NoPower', a
             missing state and 'Disconnected' never link, and a car linked to another charger is left there.
-            Then the car checks whether it is due to charge without a charging state (Tesla_car.refresh_when_due). """
+            Then the car checks whether it is due to charge without a charging state (Tesla_car.refresh_when_due),
+            and whether it is linked to a paused external charger without being on it (check_paused_mismatch). """
 
         car = self._cars[0]
         if (
@@ -950,6 +951,7 @@ class Tesla_charger(Charger):
         ):
             Registry.set_link(car, self)
         car.refresh_when_due()
+        car.check_paused_mismatch()
 
     def _apply_charging_amps(self, amps:int) -> None:
         self.charger_data.ampereCharging = amps
