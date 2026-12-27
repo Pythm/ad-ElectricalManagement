@@ -17,7 +17,7 @@ The purpose of this Appdaemon app is to help reduce your electricity bill by:
 
 ## 🚨 Breaking Changes
 
-### **v1.0.6** – guest car that says "Finished" and charges again; low-price charging from 06:00
+### **v1.0.6** – guest car that says "Finished" and charges again; low-price charging from 06:00; notifications that wait for the morning
 
 Nothing to do in the configuration. Things that behave differently:
 
@@ -34,13 +34,14 @@ Nothing to do in the configuration. Things that behave differently:
 - **A Tesla linked to its own charger keeps that link when it reports `NoPower`.** Before, the first `NoPower` report unlinked it, and so did `NoPower` 60 seconds after a start command. A Tesla can report `NoPower` for one fetch while it stands stopped on its own connector; it then had no charger and did not charge until something looked for it again. Now the link stays. With `NoPower` 60 seconds after a start command the repeated start commands stop, and the car is started again when it reports `Stopped`. A car that really was moved to an Easee is still moved: the Easee takes a car that reports `NoPower` on fresh data, also when that car is linked to its own charger. While such a car reports `NoPower` in its charging time, the data refresh is sent at most once per `refresh_when_due_minutes` (every 10 minutes when that is `0`); it was sent every minute.
 - **A Tesla with no charger link is linked back to its own charger** by the per-minute check when it is home with the cable in and reports `Stopped`, `Charging` or `Complete`. Nothing is sent to the car. `NoPower`, a missing state and `Disconnected` do not link, and a car linked to an Easee stays there. Before, this happened only when the car was in the charging list or next to start, so it could stay unlinked for hours. The check also runs every minute in a setup with a Tesla and no consumption sensors.
 - **New optional `refresh_when_due_minutes` on `tesla:` entries (default 10, `0` = off)**: a Tesla that is in its charging time but reports no charging state (`None`, `unknown` or `unavailable`) can not be started. The force data update button is now pressed at most once per `refresh_when_due_minutes` until the car answers, whether or not the car says it is asleep. `WAKE_UP` is sent only under the `wake_when_stale` rule (data older than 12 minutes and the car asleep). Nothing is sent to a car that is away, has polling off or is linked to an Easee. Before, nothing was sent and the car waited for its own next report. **Nothing to do** unless you want another value; `refresh_when_due_minutes: 0` turns it off.
+- **Looking for the car on the Easee is limited**: the wake-up and force-update rounds (10 min apart) stop after `link_max_rounds` (default 6, one hour) per cable event, and one notification is sent. Before, they repeated for as long as the cable was in and no car was linked. Set `link_max_rounds: 0` for the old behaviour.
 - **Two new notifications**, sent to `notify_receiver` also when nobody is home: when an Easee still charges with no car linked after the 5 pause commands (once per episode; the log line is now a WARNING), and when the stored max kWh for one hour is raised by 5 (with the new max and the average of the three highest hours).
 - **A Tesla paused on the Easee keeps its charge plan when it reports its cable out.** When the Easee pauses a Tesla, the car can unlock its charge port and report `Disconnected` for a few minutes while the cable is still in. The per-minute check took that as the end of the session: the plan was removed and the car was not planned again, so it did not charge until the next cable event or new prices. Now, while the Easee it is linked to reads `awaiting_start`, `ready_to_charge` or `charging`, the Easee decides: the plan stays, the car counts as plugged in, and an Easee that is charging can be paused when the hourly kWh cap is reached. A car that really left is still found by the `unlink_grace_minutes` check and the Easee's own `disconnected` handling. Cars that are not Teslas are not changed.
 - **A Tesla that matches its Easee again after a mismatch is planned again if it lost its plan** and still needs charge (not for `charge_only_on_solar` or solar charging). This happens when the `unlink_grace_minutes` wait ends with the link kept.
 - **A `climate:` without a room reading keeps the table setpoint.** Only `indoor_sensor_temp` lowers the setpoint when the room is above `target_indoor_temp`. Before, with no `indoor_sensor_temp` (or when it gave no number) the climate's own `current_temperature` was used, which on a floor-heating thermostat is the floor sensor: the setpoint flipped half a degree up and down every heating cycle and cancelled part of the table's offsets in cold weather. The climate's own reading is still used for the window notifications.
 - **New option `notify_charge_error`** (off unless added under `options`): a critical notification when a car does not start charging. It is sent when the app has sent start commands for `charge_error_minutes` (default 30, optional on every car entry) and the car is still not charging, while it is home with the cable in. A car that reports when its data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command, so old data never triggers it. One notification per failure; after the car charges, completes or is unplugged, a new failure is reported again. The retries are the same as before. See [Charge error notification](#-charge-error-notification).
 - **New optional `agent_gateway`** (the name of an [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) app, used like `notify_app`): decisions that can use an AI agent are asked from that app. For now only the charge error notification: send it critical, as a normal notification, or skip it. All other notifications go straight to `notify_app` as before. Without the key, or when the app is not running, the default is used at once.
-- **Some notifications no longer come in the night** when `notify_app` is `notify_mobiles` 0.4.0 or later from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps). A new charge plan and a finished program on a switch wait until the night ends. The raised max kWh is sent in the daytime. The program notification can be changed per switch with the new optional `program_finished`. Without `notify_app`, or with an older or your own notify app, they are sent at once as before. See [When a notification is sent](#when-a-notification-is-sent).
+- **Some notifications no longer come in the night** when `notify_app` is `notify_mobiles` 0.4.0 or later from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps). A new charge plan and a finished program on a switch wait until the night ends. The raised max kWh is sent in the daytime. The program notification can be changed per switch with the new optional `program_finished`. Without `notify_app`, or with an older or your own notify app, they are sent at once as before. Your own notify app must accept keys it does not know (`**kwargs`), because `deliver` and `critical` can now be sent too. See [When a notification is sent](#when-a-notification-is-sent).
 - **Log**: `Consumption last hour ...` and `Accumulated kWh was unavailable ...` are DEBUG lines now.
 
 ### **v1.0.5** – behaviour changes (action needed: add `power:` to every heater)
@@ -61,7 +62,6 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
 - **Cars and chargers, behaviour changes**:
   - A car without a charger link is now read from its own sensor, so a Tesla that reports `NoPower` is linked to the Easee (when the Easee is `awaiting_start`) instead of being bound to its own wall connector. A Tesla charging on its own wall connector outside the planned hours is now seen (and stopped) even if it was unlinked.
   - Easee in `ready_to_charge`: the first 10 `resume` commands are sent every minute as before, then every 10 minutes with one warning and one notification.
-  - **Looking for the car on the Easee is limited**: the wake-up and force-update rounds (10 min apart) stop after `link_max_rounds` (default 6, one hour) per cable event, and one notification is sent. Before, they repeated for as long as the cable was in and no car was linked. Set `link_max_rounds: 0` for the old behaviour.
   - Easee current sensor reading 0 while charging no longer lowers the stored amps for the first 3 minutes.
   - `WAKE_UP` is sent to a sleeping Tesla when its data is older than 12 minutes (it used to be sent only when the data was fresh). Set `wake_when_stale: false` on a car to turn this off.
   - **`wake_when_stale` and `unlink_grace_minutes` are checked**: `wake_when_stale: "false"` (a string) used to be read as true, and an `unlink_grace_minutes` that is not a number stopped the app at startup. Now `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0` are read as booleans and a number in quotes as a number. Any other value is logged at ERROR with the key, and the default is used (`wake_when_stale` true, `unlink_grace_minutes` 12). A key with no value (`wake_when_stale:`) also gives the default; it used to give false / 0.
@@ -86,7 +86,7 @@ The only configuration change needed is `power:` on the heaters (see below). Thi
   - **Guest cars** now learn the highest ampere they accept from the Easee (`limited_by_car`), for that session only. An `unavailable` guest switch no longer ends the guest's kWh estimate.
 - **`low_price_max_continuous_hours` works again** (climate/heaters only, optional). The README has described it for a long time, but the setting was read and never used: spend hours always used the 3 lowest hours of the day. It now replaces that fixed 3. **Nothing to do in the default case**: without the key the behaviour is as before (3). If you already have the key in your YAML, its value is used from now on, so a value other than 3 changes the number of spend hours. Needs [ElectricalPriceCalc](https://github.com/Pythm/ElectricalPriceCalc) 0.1.8 or later; without the key an older ElectricalPriceCalc still works. With the key and an older ElectricalPriceCalc, one WARNING per app asks you to update ElectricalPriceCalc to 0.1.8, and the spend hours use its default of 3 until then (before, the heater's price run failed with a TypeError every time).
 - **Guest car on the Easee** is handled by one class (`guest.py`): the guest id is now stable (`guest_<charger id>`), a guest switch that is already on when AppDaemon restarts recreates the guest, the teardown (queue, solar list, links, timers, Easee pause, switch off) runs once and in a fixed order, and guest sessions no longer raise `max_kWh_charged`. A warning and notification is sent if the guest switch is turned on while a Tesla is linked to the Easee. New optional `guest_remove_after_minutes` (default 12) sets how long the Easee may stay disconnected before the guest is removed.
-- **New: `climate_commander`** (optional). Climates can now be controlled by [ClimateCommander](https://github.com/Pythm/ad-ClimateCommander) 1.4.0 or later: ElectricalManagement decides save / spend / overconsumption from prices and consumption, ClimateCommander turns that into a setpoint (heaters with an outdoor-temperature table, and HVAC with a fixed indoor temperature, also in cool mode). See [Climates controlled by ClimateCommander](#-climates-controlled-by-climatecommander-climate_commander). **Nothing to do** if you keep `climate:`.
+- **New: `climate_commander`** (optional). Climates can now be controlled by [ClimateCommander](https://github.com/Pythm/ad-ClimateCommander) 1.4.0 or later: ElectricalManagement decides save / spend / overconsumption from prices and consumption, ClimateCommander turns that into a setpoint (heaters with an outdoor-temperature table, and HVAC with a fixed indoor temperature, also in cool mode). See [Climates controlled by ClimateCommander](#️-climates-controlled-by-climatecommander-climate_commander). **Nothing to do** if you keep `climate:`.
 - **`climate:` is deprecated** (a WARNING is logged at startup). It still works unchanged. Move the climate to a ClimateCommander app when convenient; the learned consumption data is kept because it is stored under the entity id.
 - **`temperatures` table boundary**: an entry now applies from its `out` value and up, as documented. Before, an outdoor temperature of exactly `7.0` used the entry below `out: 7`. Only exact readings change.
 - **Expected heater consumption after a save period** (used for the charge plan) now looks up the learned data by hours off. It used minutes, so it always used the longest-off data. Charge time estimates after save periods change.
@@ -344,6 +344,23 @@ Running multiple ElectricalManagement instances? Configure a home_name so you kn
 > [!TIP]  
 > Long press notifications for options
 
+**With `notify_mobiles`** from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps#notify_mobiles) you define each person once, and messages can wait for the morning. `notify_receiver` (and `recipient` on a heater) then holds the **person labels** from `recipients` in `notify_mobiles`, not phone service names:
+
+```yaml
+electricity:
+  module: electricalManagement
+  class: ElectricalUsage
+  dependencies:
+    - electricalPriceCalc
+    - notify_mobiles
+  electricalPriceApp: electricalPriceCalc
+  notify_app: notify_mobiles
+  notify_receiver:
+    - Me
+```
+
+Only add `notify_mobiles` to `dependencies` when that app exists in your configuration. Otherwise this app does not start, and there may be no error in the log.
+
 You can also configure `electricalManagement` to use your own Notification app instead with `notify_app`. You'll need to have a function in your app to receive. App sends one call with kwargs: message, message_title, message_recipient, and also_if_not_home. Data might contain tag to replace old notifications. Some notifications also have `deliver`, `critical`, `only_when_away`, `wait_until_home` or `max_wait_hours`, which your app can use or ignore. More kwargs can be added later or on request, so keep `**kwargs` in the function.
 
 ```python
@@ -368,7 +385,7 @@ If you use your own app the notify_overconsumption will only notify you when hom
 
 ##### When a notification is sent
 
-With `notify_app` set to `notify_mobiles` 0.4.0 or later, these notifications do not come in the night. `notify_mobiles` decides when the night ends and when the daytime starts (`daytime_start`).
+With `notify_app` set to `notify_mobiles` 0.4.0 or later, these notifications do not come in the night. `notify_mobiles` decides when the night ends and when the daytime starts (`daytime_start`), see [Set up: hold messages at night](https://github.com/Pythm/Pythm_AppdaemonApps#set-up-hold-messages-at-night).
 
 | Notification | Sent |
 |---|---|
@@ -377,11 +394,11 @@ With `notify_app` set to `notify_mobiles` 0.4.0 or later, these notifications do
 | Max kWh usage raised | in the daytime |
 | All others | at once |
 
-A newer charge plan replaces the one that waits. The built-in notifications (no `notify_app`) are always sent at once.
+A newer charge plan replaces the one that waits. A plan made in the night is told when the night ends, and the charging can be over by then; `infotext` always shows the current plan. The built-in notifications (no `notify_app`) are always sent at once.
 
 #### 🚨 Charge error notification
 
-Add `notify_charge_error` under `options` to get a **critical** notification (it rings through silent mode and Do Not Disturb) when a car that should charge does not start. The app keeps sending start commands as before; when the car has still not started after `charge_error_minutes` (default 30) of start commands, while it is home with the cable in, `notify_receiver` gets *"<car> is not charging ... Try to unplug the cable and plug it in again."* Cars that report when their data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command. One notification per failure. A pause in the start commands (the charging time ended, the hourly cap is reached) sends nothing. Guest cars are left out.
+Add `notify_charge_error` under `options` to get a **critical** notification (it makes a sound also on a muted phone, if the phone allows it) when a car that should charge does not start. The app keeps sending start commands as before; when the car has still not started after `charge_error_minutes` (default 30) of start commands, while it is home with the cable in, `notify_receiver` gets *"<car> is not charging ... Try to unplug the cable and plug it in again."* Cars that report when their data was last updated (Tesla `data_last_update_time`) must also have sent new data after the first start command. One notification per failure. With `notify_mobiles` only people who are home get it. A pause in the start commands (the charging time ended, the hourly cap is reached) sends nothing. Guest cars are left out.
 
 ```yaml
   options:
@@ -391,9 +408,9 @@ Add `notify_charge_error` under `options` to get a **critical** notification (it
       charge_error_minutes: 30   # optional, every car entry; at least two data updates of the car
 ```
 
-The critical keys are added to `data` for the Home Assistant Companion app: `push` with `interruption-level: critical` and a critical sound (iOS; the app must be allowed to send critical alerts), and `ttl: 0`, `priority: high`, `channel: alarm_stream` (Android). Your own `notify_app` receives them in `data` and must pass `data` on to the notify service. It also gets `critical=True`.
+The critical keys are added to `data` for the Home Assistant Companion app: `push` with `interruption-level: critical` and a critical sound (iOS), and `ttl: 0`, `priority: high`, `channel: alarm_stream` (Android). What each phone must allow, and how to test it: [Set up: critical notifications](https://github.com/Pythm/Pythm_AppdaemonApps#set-up-critical-notifications). With a notify group as receiver in `notify_mobiles`, set `companion_app: true` on it. Your own `notify_app` receives them in `data` and must pass `data` on to the notify service. It also gets `critical=True`.
 
-**Agent gateway (optional).** With `agent_gateway: <app name>` the app asks that app, [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway), (used like `notify_app`) to decide, where a decision can use an AI agent. Everything else, including all other notifications, works as before without it. The app calls `request(source, kind, context, choices, default, callback)` on the gateway: for a charge error `kind` is `charge_error`, `choices` are `notify_critical`, `notify_normal` and `skip`, `default` is `notify_critical`, and `context` holds the car facts (car, charger, states, minutes trying, battery level, kWh to charge, finish-by hour) and the proposed `message`. The gateway calls `callback(decision, extra)` once; `extra` may hold a new `message` and a `reason`. This app then acts itself: it sends with its own `notify_app`, or logs the skip. A decision that was not offered counts as the default. When the named app is not running or `request` fails, the default is used at once with a WARNING; when the gateway never calls back, the default is used after 20 minutes. Put the gateway app in `dependencies`.
+**Agent gateway (optional).** With `agent_gateway: <app name>` the app asks that app, [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway), (used like `notify_app`) to decide, where a decision can use an AI agent. Everything else, including all other notifications, works as before without it. The app calls `request(source, kind, context, choices, default, callback)` on the gateway: for a charge error `kind` is `charge_error`, `choices` are `notify_critical`, `notify_normal` and `skip`, `default` is `notify_critical`, and `context` holds the car facts (car, charger, states, minutes trying, battery level, kWh to charge, finish-by hour) and the proposed `message`. The gateway calls `callback(decision, extra)` once; `extra` may hold a new `message` and a `reason`. This app then acts itself: it sends with its own `notify_app`, or logs the skip. A decision that was not offered counts as the default. When the named app is not running or `request` fails, the default is used at once with a WARNING; when the gateway never calls back, the default is used after 20 minutes. Put the gateway app in `dependencies`. What the agent should look at first, for example your calendar, is something you tell the agent itself.
 
 ```yaml
   agent_gateway: agent_gateway          # optional, the name of the gateway app
@@ -441,7 +458,7 @@ self.fire_event("MODE_CHANGE", mode = 'your_mode_name')
 ```
 
 > [!TIP]
-> `ElectricalManagement` now supports the same translation on Modes as Lightwand. Check out the documentation for Lightwand in the [translation section](https://github.com/Pythm/ad-Lightwand?tab=readme-ov-file#translating-or-changing-modes) to listen for another event than `"MODE_CHANGE"` or use your own names for the pre defined mode names and change `"fire"` and `"false-alarm"` to comply with rest of your smart home. To adopt the translation, configure the `ModeTranslation` app that comes with Lightwand 2.3.0 and add `dependencies: mode_translation` to `ElectricalManagement`, so the names are loaded before this app starts (older Lightwand versions: one Lightwand room app configured with the translation settings). Without Lightwand installed the English names are used.
+> `ElectricalManagement` now supports the same translation on Modes as Lightwand. Check out the documentation for Lightwand in the [translation section](https://github.com/Pythm/ad-Lightwand?tab=readme-ov-file#-translating-or-changing-modes) to listen for another event than `"MODE_CHANGE"` or use your own names for the pre defined mode names and change `"fire"` and `"false-alarm"` to comply with rest of your smart home. To adopt the translation, configure the `ModeTranslation` app that comes with Lightwand 2.3.0 and add `dependencies: mode_translation` to `ElectricalManagement`, so the names are loaded before this app starts (older Lightwand versions: one Lightwand room app configured with the translation settings). Without Lightwand installed the English names are used.
 
 ---
 
@@ -695,7 +712,7 @@ Notes:
 Here you configure climate entities that you want to control based on outside temperature and electricity price.
 
 > [!WARNING]
-> `climate:` is deprecated and logs a WARNING. It still works. New setups should configure the climate in ClimateCommander and list it under [`climate_commander`](#-climates-controlled-by-climatecommander-climate_commander). ClimateCommander accepts the same keys (`heater`, `temperatures`, `target_heater_temp`, `save_temp`, `save_temp_offset`, `vacation_temp`, `window_temp`, ...); the energy keys stay here.
+> `climate:` is deprecated and logs a WARNING. It still works. New setups should configure the climate in ClimateCommander and list it under [`climate_commander`](#️-climates-controlled-by-climatecommander-climate_commander). ClimateCommander accepts the same keys (`heater`, `temperatures`, `target_heater_temp`, `save_temp`, `save_temp_offset`, `vacation_temp`, `window_temp`, ...); the energy keys stay here.
 
 > For HVAC and other climate entities that are not very power consuming, you should check out [Climate Commander](https://github.com/Pythm/ad-ClimateCommander). That app is written to keep a constant inside temperature.
 
@@ -712,7 +729,7 @@ Set the heater's rated `power` in watts on every climate and switch (it is not l
 
 ### 🌡️ Temperatures
 
-The climate is programmed to react to outdoor conditions configured with [Weather Sensors](https://github.com/Pythm/ad-ElectricalManagement?tab=readme-ov-file#weather-sensors). It's also recommended to use an additional indoor temperature sensor defined with `indoor_sensor_temp`. With that you can set a indoor target, either with `target_indoor_temp` as an integer, or `target_indoor_input` as an Home Assistant input_number helper. As of version 1.0.3 you can also set a `target_heater_temp` to set the target the heater will adjust to. This is useful if you need a higher set temperature in the heater that the room measures. This can also be set with a Home Assistant helper `target_heater_input`. The setpoint comes from the `temperatures` table; the indoor sensor only lowers it when the room is above the indoor target (by the difference, capped at 3 degrees together with the window sensor). Without the sensor, or while it is unavailable, the table setpoint is used as it is: the climate's own `current_temperature` does not change the setpoint.
+The climate is programmed to react to outdoor conditions configured with [Weather Sensors](#️-weather-sensors). It's also recommended to use an additional indoor temperature sensor defined with `indoor_sensor_temp`. With that you can set a indoor target, either with `target_indoor_temp` as an integer, or `target_indoor_input` as an Home Assistant input_number helper. As of version 1.0.3 you can also set a `target_heater_temp` to set the target the heater will adjust to. This is useful if you need a higher set temperature in the heater that the room measures. This can also be set with a Home Assistant helper `target_heater_input`. The setpoint comes from the `temperatures` table; the indoor sensor only lowers it when the room is above the indoor target (by the difference, capped at 3 degrees together with the window sensor). Without the sensor, or while it is unavailable, the table setpoint is used as it is: the climate's own `current_temperature` does not change the setpoint.
 
 The `temperatures` dictionary consists of multiple temperature settings that adapt to the given `out`door temperature. An entry applies from its `out` value and up to the next entry; below the first entry the first one is used. Version 0.1.5 introduces additional ways to set climate temperatures.
 
@@ -924,7 +941,7 @@ The appliance counts as running when the power has been above `start_threshold` 
 |---|---|---|
 | `deliver` | `morning` | `now` sends at once. `morning` does not send in the night, but when it ends. `daytime` sends only in the daytime. |
 | `also_if_not_home` | `true` | `false` sends only to people who are home. |
-| `only_when_away` | `false` | `true` sends only to people who are away. |
+| `only_when_away` | `false` | `true` sends only to people who are away. A recipient without `tracker` in `notify_mobiles` counts as home and does not get it. |
 | `wait_until_home` | `false` | `true` keeps the message for a person who is away until they are home. Needs `also_if_not_home: false`. |
 | `max_wait_hours` | set in `notify_mobiles` | How long a message waits for a person to come home. `0` is no limit. |
 
@@ -940,7 +957,7 @@ Pull request against the dev branch is much appriciated.
 
 ## 📄 Example App Configuration
 
-Putting it all together in a configuration. Numbers are the defaults where a key has one, except these examples: every `power`, the climate's `save_temp_offset`, `save_temp`, `vacation_temp`, `temperatures`, `on_for_minimum: 12` and `getting_cold: 20` (defaults 6 and 18), and the switch's `max_continuous_hours: 8`, `on_for_minimum: 8` and `pricedrop: 0.3` (defaults 2, 6 and 1). `climate:` is deprecated: new setups use [`climate_commander`](#-climates-controlled-by-climatecommander-climate_commander).
+Putting it all together in a configuration. Numbers are the defaults where a key has one, except these examples: every `power`, the climate's `save_temp_offset`, `save_temp`, `vacation_temp`, `temperatures`, `on_for_minimum: 12` and `getting_cold: 20` (defaults 6 and 18), and the switch's `max_continuous_hours: 8`, `on_for_minimum: 8` and `pricedrop: 0.3` (defaults 2, 6 and 1). `climate:` is deprecated: new setups use [`climate_commander`](#️-climates-controlled-by-climatecommander-climate_commander).
 
 ```yaml
 electricity:
