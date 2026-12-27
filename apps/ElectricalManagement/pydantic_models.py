@@ -118,7 +118,7 @@ class MaxUsage(BaseModel):
     topUsage: List[float] = Field(default_factory=lambda: [0, 0, 0])
     calculated_difference_on_idle: float = 1.1
     # Month (1..12) the stored max_kwh_usage_pr_hour and topUsage belong to; 0 = not saved yet
-    # (a file from before 1.0.6, it is then taken to belong to the current month).
+    # (a file from before 1.1.0, it is then taken to belong to the current month).
     month: int = 0
 
     @field_validator('month', mode='before')

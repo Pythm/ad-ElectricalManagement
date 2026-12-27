@@ -51,7 +51,7 @@ from electrical_chargers import Charger, Tesla_charger, Audi_charger, Easee, Onb
 from electrical_heater import Heater, Climate, On_off_switch, ClimateCommanderHeater
 from guest import DEFAULT_GUEST_REMOVE_AFTER_MINUTES, DEFAULT_GUEST_RESUME_MINUTES
 
-__version__ = "1.0.6"
+__version__ = "1.1.0"
 
 MAX_TEMP_DIFFERENCE = 5
 MAX_CONSUMPTION_RATIO_DIFFERENCE = 3
