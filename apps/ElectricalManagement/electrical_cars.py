@@ -333,6 +333,19 @@ class Car:
             be wrong in this way override it (Tesla_car); the others keep their own reading. """
         return False
 
+    def paused_on_external_charger(self) -> bool:
+        """ True when the external charger (Easee) the car is linked to has its cable in and stands paused
+            or waiting. The car itself can still say 'Charging': old data, or it charges on its own charger
+            while another car is on this one. A new ampere limit would lift the pause of an Easee. """
+
+        charger = self.connected_charger
+        return (
+            charger is not None
+            and charger is not self.onboard_charger
+            and charger.cable_in_for_linked_car() is True
+            and charger.getChargingState() == 'awaiting_start'
+        )
+
     def asleep(self) -> bool:
         """ Returns True if car is sleeping.
         """

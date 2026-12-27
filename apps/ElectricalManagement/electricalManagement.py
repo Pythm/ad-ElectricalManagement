@@ -2053,6 +2053,9 @@ class ElectricalUsage(ad.ADBase):
                 # A Tesla paused by the external charger reports Disconnected with the cable still in. The
                 # charger it is linked to decides here; the car's unlink grace period handles a car that left.
                 ChargingState = car.connected_charger.getChargingState()
+            elif ChargingState == 'Charging' and car.paused_on_external_charger():
+                # The charger decides here too: it is started in charging time and else left paused.
+                ChargingState = 'awaiting_start'
             if car.connected_charger is None or not ChargingState:
                 # An unlinked car now reports its OWN state (getCarChargerState no longer returns
                 # False without a charger). It must not enter the charger branches below, which
@@ -2434,6 +2437,8 @@ class ElectricalUsage(ad.ADBase):
             car = self.registry.get_car(queue_id)
             if car is None or car.connected_charger is None:
                 continue
+            if car.paused_on_external_charger():
+                continue   # nothing to reduce, and a new limit would lift the pause
 
             ampere_charging = car.connected_charger.charger_data.ampereCharging
             if ampere_charging == 0:
