@@ -12,6 +12,18 @@ from registry import Registry
 DEFAULT_FINISH_BY_HOUR = 7
 # Car data older than this is 'stale' (see Car.recentlyUpdated / Tesla_car.wakeMeUp).
 STALE_DATA_MINUTES = 12
+# Minutes between two data refreshes of a car that is due to charge but gives no usable charging state
+# (Tesla_car.refresh_when_due, and the NoPower wake-up in the per-minute queue check).
+DEFAULT_REFRESH_WHEN_DUE_MINUTES = 10
+# Charge error (option `notify_charge_error`): minutes of unanswered start commands before the car is
+# reported as not charging. Longer than two Tesla data fetches (~11 min each). Car key charge_error_minutes.
+DEFAULT_CHARGE_ERROR_MINUTES = 30
+# A pause in the start commands longer than this means the app stopped trying (no charging time, kWh cap,
+# a car on NoPower): the wait starts over. Above the Easee resume back-off (10 min).
+CHARGE_ERROR_START_GAP_MINUTES = 15
+# The notification is only sent while the app is still trying: the latest start command is at most this old.
+# A car that the app stopped starting (charging time over, kWh cap) is not reported.
+CHARGE_ERROR_ACTIVE_MINUTES = 2
 
 class Car:
     """ Car parent class
@@ -31,6 +43,11 @@ class Car:
         car reports a state that differs from its external charger (e.g. Easee), wait this many
         minutes before unlinking and check again, because cloud data from a sleeping car is often
         old or wrong. 0 unlinks at once.
+        refresh_when_due_minutes (`tesla` entries only, the others use 0): number, default 10. A car
+        that is due to charge now but reports no charging state (None / unknown / unavailable) gets a
+        force data update at most once per this many minutes (Tesla_car.refresh_when_due). 0 = off.
+        charge_error_minutes (every car entry): number, default 30. With the option `notify_charge_error`,
+        minutes of unanswered start commands before the car is reported as not charging (charge_error_check).
     """
     def __init__(self, api,
         namespace:str,
@@ -40,6 +57,7 @@ class Car:
         charging_scheduler,
         wake_when_stale:bool = True,
         unlink_grace_minutes:float = 0,
+        refresh_when_due_minutes:float = 0,
     ):
 
         self.ADapi = api
@@ -50,6 +68,13 @@ class Car:
         self.unlink_grace_minutes:float = max(0.0, float(unlink_grace_minutes or 0))
         self._unlink_grace_handler = None
         self._completion_deferred = False   # charger completed while the car still reported an unfinished charge
+        self.refresh_when_due_minutes:float = max(0.0, float(refresh_when_due_minutes or 0))
+        self._last_due_refresh = None       # time of the last refresh allowed by due_refresh_allowed
+        # Charge error watch (charge_error_check). Set by the main app from the car's YAML entry.
+        self.charge_error_minutes:float = DEFAULT_CHARGE_ERROR_MINUTES
+        self._start_first = None            # first start command of the current unanswered run
+        self._start_last = None             # latest start command
+        self._charge_error_sent = False     # one notification until the car charges, completes or is unplugged
 
         self.vehicle_id = vehicle_id
         self.carName = carName
@@ -294,11 +319,32 @@ class Car:
         """
         if self.getLocation() == 'home':
             if self.car_data.charger_sensor is not None:
-                return self.ADapi.get_state(self.car_data.charger_sensor, namespace = self.namespace) == 'on'
+                if self.ADapi.get_state(self.car_data.charger_sensor, namespace = self.namespace) == 'on':
+                    return True
+                return self.external_charger_holds_car()
             if self.connected_charger is not None:
                 return self.connected_charger.getChargingState() not in ['Disconnected']
             return True
         return False
+
+    def external_charger_holds_car(self) -> bool:
+        """ True when the car's own 'cable out' / 'Disconnected' must give way to the external charger it is
+            linked to, because that charger still reads its cable in. Only cars whose own reading is known to
+            be wrong in this way override it (Tesla_car); the others keep their own reading. """
+        return False
+
+    def paused_on_external_charger(self) -> bool:
+        """ True when the external charger (Easee) the car is linked to has its cable in and stands paused
+            or waiting. The car itself can still say 'Charging': old data, or it charges on its own charger
+            while another car is on this one. A new ampere limit would lift the pause of an Easee. """
+
+        charger = self.connected_charger
+        return (
+            charger is not None
+            and charger is not self.onboard_charger
+            and charger.cable_in_for_linked_car() is True
+            and charger.getChargingState() == 'awaiting_start'
+        )
 
     def asleep(self) -> bool:
         """ Returns True if car is sleeping.
@@ -397,6 +443,100 @@ class Car:
         """ Asks the car for new data before it is linked to or ruled out for a charger. """
         self.forceAPIupdate()
 
+    def due_refresh_allowed(self) -> bool:
+        """ Rate limit for the data refreshes of a car that is due to charge (refresh_when_due, and the
+            NoPower wake-up in the per-minute queue check): True at most once per
+            refresh_when_due_minutes (DEFAULT_REFRESH_WHEN_DUE_MINUTES when that is 0), and the time is
+            stored. Not persisted: the first refresh after a restart is allowed. """
+        minutes = self.refresh_when_due_minutes if self.refresh_when_due_minutes > 0 else DEFAULT_REFRESH_WHEN_DUE_MINUTES
+        now = self.ADapi.datetime(aware = True)
+        if self._last_due_refresh is not None and (now - self._last_due_refresh).total_seconds() < minutes * 60:
+            return False
+        self._last_due_refresh = now
+        return True
+
+    def refresh_when_due(self) -> None:
+        """ Runs every minute from the car's own charger. Only a Tesla refreshes (Tesla_car). """
+        pass
+
+    def note_start_sent(self) -> None:
+        """ A charger sent a start command for this car (startCharging and the start/resume loops).
+            Starts the charge error wait on the first command, or again after a pause longer than
+            CHARGE_ERROR_START_GAP_MINUTES (the app had stopped trying). """
+
+        now = self.ADapi.datetime(aware = True)
+        if (
+            self._start_first is None
+            or self._start_last is None
+            or (now - self._start_last) > timedelta(minutes = CHARGE_ERROR_START_GAP_MINUTES)
+        ):
+            self._start_first = now
+        self._start_last = now
+
+    def _clear_charge_error_wait(self, allow_new_notification:bool) -> None:
+        self._start_first = None
+        self._start_last = None
+        if allow_new_notification:
+            self._charge_error_sent = False
+
+    def charge_error_check(self) -> Optional[dict]:
+        """ Runs every minute when the option `notify_charge_error` is on. Returns the facts for ONE
+            notification when the app has sent start commands without a pause for charge_error_minutes
+            and the car still does not charge, else None. The latest start command must be at most
+            CHARGE_ERROR_ACTIVE_MINUTES old (the app is still trying).
+
+            Not charging must be certain: the car is linked, home and plugged in, neither the car nor its
+            charger reports Charging, Complete or Disconnected, and a car with a data_last_update_time
+            sensor has sent new data after the first start command that is less than STALE_DATA_MINUTES
+            old (a car without that sensor is judged on the time alone). Charging, Complete or a cable out
+            ends the wait and allows a new notification later; a pause in the start commands only ends
+            the wait. """
+
+        first = self._start_first
+        if first is None:
+            return None
+        charger = self.connected_charger
+        if charger is None or self.isAway() or not self.isConnected():
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        car_state = self.getCarChargerState()
+        charger_state = charger.getChargingState()
+        if car_state == 'Disconnected' and self.external_charger_holds_car():
+            car_state = charger_state
+        if 'Charging' in (car_state, charger_state) or 'Complete' in (car_state, charger_state):
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        if 'Disconnected' in (car_state, charger_state):
+            self._clear_charge_error_wait(allow_new_notification = True)
+            return None
+        now = self.ADapi.datetime(aware = True)
+        if now - self._start_last > timedelta(minutes = CHARGE_ERROR_START_GAP_MINUTES):
+            self._clear_charge_error_wait(allow_new_notification = False)
+            return None
+        if self._charge_error_sent:
+            return None
+        if now - first < timedelta(minutes = self.charge_error_minutes):
+            return None
+        if now - self._start_last > timedelta(minutes = CHARGE_ERROR_ACTIVE_MINUTES):
+            return None
+        if self.car_data.data_last_update_time and not (self.data_updated_since(first) and self.recentlyUpdated()):
+            return None
+
+        self._charge_error_sent = True
+        soc = None
+        if self.car_data.battery_sensor:
+            soc = to_float_or_none(self.ADapi.get_state(self.car_data.battery_sensor, namespace = self.namespace))
+        return {
+            'car': self.carName,
+            'charger': charger.charger,
+            'car_state': car_state,
+            'charger_state': charger_state,
+            'minutes_trying': int((now - first).total_seconds() // 60),
+            'battery_soc': soc,
+            'kWh_to_charge': self.car_data.kWh_remain_to_charge,
+            'finish_by_hour': self.finish_by_hour,
+        }
+
     def dontStopMeNow(self) -> bool:
         """ Returns true if charger should not or can not be stopped.
         """
@@ -439,6 +579,8 @@ class Car:
             return self.car_data.kWh_remain_to_charge
         if self.car_data.charge_limit:
             battery_pct = self.car_battery_soc()
+            if battery_pct is None:
+                return float(self.car_data.kWh_remain_to_charge)
             limit_pct = self.ADapi.get_state(self.car_data.charge_limit, namespace = self.namespace)
             try:
                 battery_pct = float(battery_pct)
@@ -456,8 +598,9 @@ class Car:
             return self.car_data.kWh_remain_to_charge
         return -2
 
-    def car_battery_soc(self) -> int:
-        """ Returns battery State of charge.
+    def car_battery_soc(self) -> Optional[float]:
+        """ Returns battery State of charge. None when it can not be read, none is cached since the
+            cable went in and a kWh to charge is stored: kWhRemaining then keeps that stored kWh.
         """
         SOC = -1
         if self.car_data.battery_sensor:
@@ -482,6 +625,9 @@ class Car:
                 kWhRemain = float(self.car_data.kWh_remain_to_charge)
             except Exception:
                 kWhRemain = -1
+            if kWhRemain > 0:
+                # owner: keep the last known kWh rather than guess the battery level (after a restart).
+                return None
             if kWhRemain == -1:
                 SOC = 100
             else:
@@ -635,6 +781,7 @@ class Tesla_car(Car):
         charging_scheduler,
         wake_when_stale:bool = True,
         unlink_grace_minutes:float = STALE_DATA_MINUTES,
+        refresh_when_due_minutes:float = DEFAULT_REFRESH_WHEN_DUE_MINUTES,
     ):
 
         self.vehicle_id = None
@@ -662,6 +809,7 @@ class Tesla_car(Car):
             charging_scheduler = charging_scheduler,
             wake_when_stale = wake_when_stale,
             unlink_grace_minutes = unlink_grace_minutes,
+            refresh_when_due_minutes = refresh_when_due_minutes,
         )
         self.onboard_charger = None
 
@@ -698,7 +846,10 @@ class Tesla_car(Car):
             car_status = new
         ):
             # Car and charger agree again: a pending grace check is no longer needed.
+            grace_was_pending = self._unlink_grace_handler is not None
             self._cancel_unlink_grace()
+            if grace_was_pending:
+                self._replan_if_plan_lost()
             return
 
         if (
@@ -708,13 +859,33 @@ class Tesla_car(Car):
             # Cloud data from a (sleeping) car can be old or wrong while the external charger is the
             # real sensor. Give the car time to report again before unlinking.
             if self._unlink_grace_handler is None or not self.ADapi.timer_running(self._unlink_grace_handler):
+                self.ADapi.log(f"State of {self.carName} is {new} not equal to charger {self.connected_charger.getChargingState()}. Waiting {self.unlink_grace_minutes:g} min before unlinking")
                 self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched,
                     self.unlink_grace_minutes * 60,
                     charger = self.connected_charger
                 )
             return
 
+        self.ADapi.log(f"State of car is {new} not equal to charger: {self.connected_charger.getChargingState()}. Need to unlink")
         self._unlink_and_try_onboard()
+
+    def check_paused_mismatch(self) -> None:
+        """ Runs every minute (Tesla_charger.check_unlinked). The external charger stands paused while the car
+            says 'Charging' or 'Stopped': it may be on its own charger, with another car on the external one.
+            No event comes when the car reported before the charger was paused, so the grace period is started
+            here. It is not shortened by old data: see fresh_since in _unlink_if_still_mismatched. """
+
+        if self.unlink_grace_minutes <= 0 or not self.paused_on_external_charger():
+            return
+        if self._unlink_grace_handler is not None and self.ADapi.timer_running(self._unlink_grace_handler):
+            return
+        if self.getCarChargerState() not in ('Charging', 'Stopped'):
+            return
+        self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched,
+            self.unlink_grace_minutes * 60,
+            charger = self.connected_charger,
+            fresh_since = self.ADapi.datetime(aware = True)
+        )
 
     def _cancel_unlink_grace(self) -> None:
         if cancel_timer_handler(ADapi = self.ADapi, handler = self._unlink_grace_handler, name = self.carName):
@@ -722,7 +893,9 @@ class Tesla_car(Car):
 
     def _unlink_if_still_mismatched(self, kwargs) -> None:
         """ Grace period over: unlink only if the same charger is still linked and the car's current
-            state still differs from it. A missing value (unavailable) is no evidence, so keep the link. """
+            state still differs from it. A missing value (unavailable) is no evidence, so keep the link.
+            fresh_since (check_paused_mismatch): the car must have sent data after that time, else its state
+            can be from before the pause, and it is read again in a minute. """
         self._unlink_grace_handler = None
         charger = kwargs.get('charger')
         if self.connected_charger is None or self.connected_charger is not charger:
@@ -735,8 +908,48 @@ class Tesla_car(Car):
             return
         if state == 'Starting':
             state = 'Charging'
-        if not charger.compareChargingState(car_status = state):
-            self._unlink_and_try_onboard()
+        if charger.compareChargingState(car_status = state):
+            self._replan_if_plan_lost()
+            return
+        fresh_since = kwargs.get('fresh_since')
+        if fresh_since is not None and not self.data_updated_since(fresh_since):
+            self._unlink_grace_handler = self.ADapi.run_in(self._unlink_if_still_mismatched, 60,
+                charger = charger,
+                fresh_since = fresh_since
+            )
+            return
+        self.ADapi.log(f"State of car is {state} not equal to charger: {charger.getChargingState()} after grace period. Need to unlink")
+        self._unlink_and_try_onboard()
+        if state == 'Charging' and self.connected_charger is not None and self.connected_charger is self.onboard_charger:
+            # It charged on its own charger while it was linked elsewhere. Linking plans it, but an unchanged
+            # plan returns there without a stop. ChargingStarted stops it outside its charging time.
+            self.onboard_charger.ChargingStarted(None, None, None, None, {})
+
+    def external_charger_holds_car(self) -> bool:
+        """ A Tesla whose charging is paused by an external charger (Easee) unlocks its charge port and reports
+            its cable out / 'Disconnected' for a while, with the cable still in. While the external charger it
+            is linked to reads its cable in, that charger decides: the plan stays, and the unlink grace period
+            settles a car that really left (a wrong link). """
+
+        charger = self.connected_charger
+        return (
+            charger is not None
+            and charger is not self.onboard_charger
+            and charger.cable_in_for_linked_car() is True
+        )
+
+    def _replan_if_plan_lost(self) -> None:
+        """ Safety net after a car/charger mismatch that ended with the link kept: if the car lost its plan in
+            between and still needs charge, it is planned again. Without it, nothing re-plans a car that waits
+            on an external charger until the next cable event or new prices. """
+
+        if self.charging_scheduler.isQueued(vehicle_id = self.vehicle_id):
+            return
+        if self.charging_on_solar or self.charge_only_on_solar:
+            return
+        if self.kWhRemaining() > 0 and self.isConnected():
+            self.ADapi.log(f"{self.carName}: no charge plan after the car matched {getattr(self.connected_charger, 'charger', None)} again. Planning")
+            self.findNewChargeTime()
 
     def _unlink_and_try_onboard(self) -> None:
         """ Unlinks the car. The onboard charger does not look for its car while the car is linked to
@@ -765,6 +978,32 @@ class Tesla_car(Car):
                 parameters = { 'path_vars': {'vehicle_id': self.vehicle_id}, 'wake_if_asleep' : True}
             )
         self.forceAPIupdate()
+
+    def refresh_when_due(self) -> None:
+        """ A car that is due to charge now (Scheduler.isChargingTime for this car) but has no charging
+            state (None / unknown / unavailable) can not be started: startChargingCar needs 'Stopped'.
+            It is asked for new data with wakeMeUp at most once per refresh_when_due_minutes (0 = off):
+            the force-data-update press is sent whether or not the car says it is asleep, and WAKE_UP only
+            under the wakeMeUp rule (wake_when_stale, stale data and asleep). Nothing is sent to a car
+            that is not home, that has polling off, or that is linked to an external charger (its state
+            is then read from that charger). """
+        if self.refresh_when_due_minutes <= 0 or self.car_data.charger_sensor is None:
+            return
+        if self.connected_charger is not None and self.connected_charger is not self.onboard_charger:
+            return
+        if not self._polling_of_data() or self.getLocation() != 'home':
+            return
+        charging_state = self.ADapi.get_state(self.car_data.charger_sensor,
+            namespace = self.namespace,
+            attribute = 'charging_state'
+        )
+        if charging_state is not None and charging_state != '' and charging_state not in UNAVAIL:
+            return
+        if not self.charging_scheduler.isChargingTime(vehicle_id = self.vehicle_id):
+            return
+        if not self.due_refresh_allowed():
+            return
+        self.wakeMeUp()
 
     def wakeMeUp(self) -> None:
         """ Function to wake up connected cars.

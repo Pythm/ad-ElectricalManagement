@@ -6,8 +6,8 @@ from datetime import datetime, time, timedelta
 import os
 import time as time_module
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, conlist, conint, field_validator
+from typing import Any, Callable, Dict, List, Literal, Optional, Union
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, conlist, conint, field_validator, model_validator
 
 # WattSlot/Decision live in utils.py; re-exported here so existing
 # `from pydantic_models import WattSlot, Decision` keeps working.
@@ -20,11 +20,19 @@ KNOWN_OPTIONS = frozenset({
     'notify_overconsumption_also_when_away',
     'notify_overconsumption',
     'pause_charging',
+    'notify_charge_error',
 })
 
 
 def _none_to_list(value: Any) -> Any:
     return [] if value is None else value
+
+
+# A value is either one number or one number per month (keys 1..12), like daytax/nighttax in
+# ElectricalPriceCalc.
+MonthValue = Union[float, Dict[int, float]]
+
+_ALL_MONTHS = frozenset(range(1, 13))
 
 
 class ElectricalManagementConfig(BaseModel):
@@ -41,6 +49,8 @@ class ElectricalManagementConfig(BaseModel):
     main_namespace: str = 'default'
     notify_app: str | None = None
     notify_receiver: List[str] = Field(default_factory=list)
+    # Decisions that need an agent are asked from this app (an agent gateway, its own app like notify_app).
+    agent_gateway: str | None = None
     home_name: str = 'home'
     json_path: str | None = None
 
@@ -49,7 +59,7 @@ class ElectricalManagementConfig(BaseModel):
     power_production: str | None = None
     accumulated_production_current_hour: str | None = None
 
-    max_kwh_goal: float = 15
+    max_kwh_goal: MonthValue = 15
     buffer: float = 0.4
     options: List[str] = Field(default_factory=list)
     automate: Union[bool, str] = True
@@ -76,6 +86,22 @@ class ElectricalManagementConfig(BaseModel):
             return [value]
         return value
 
+    @field_validator('max_kwh_goal')
+    @classmethod
+    def _goal_for_every_month(cls, value: MonthValue) -> MonthValue:
+        if isinstance(value, dict):
+            missing = sorted(_ALL_MONTHS - set(value))
+            if missing:
+                raise ValueError(f"missing month keys {missing}; a max_kwh_goal dict must cover months 1..12")
+            bad = sorted(month for month, goal in value.items() if goal <= 0)
+            if bad:
+                raise ValueError(f"max_kwh_goal must be above 0, check months {bad}")
+        return value
+
+    def goal_for_month(self, month: int) -> float:
+        """ The configured hourly kWh goal for a month (1..12). """
+        return self.max_kwh_goal[month] if isinstance(self.max_kwh_goal, dict) else self.max_kwh_goal
+
     @field_validator('options', 'tesla', 'audi', 'cars', 'easee', 'climate', 'climate_commander', 'heater_switches', mode='before')
     @classmethod
     def _empty_list_when_missing(cls, value: Any) -> Any:
@@ -91,6 +117,14 @@ class MaxUsage(BaseModel):
     max_kwh_usage_pr_hour: float = 0
     topUsage: List[float] = Field(default_factory=lambda: [0, 0, 0])
     calculated_difference_on_idle: float = 1.1
+    # Month (1..12) the stored max_kwh_usage_pr_hour and topUsage belong to; 0 = not saved yet
+    # (a file from before 1.1.0, it is then taken to belong to the current month).
+    month: int = 0
+
+    @field_validator('month', mode='before')
+    @classmethod
+    def _no_month_when_null(cls, value: Any) -> Any:
+        return 0 if value is None else value
 
 class HighConsumptionHour(BaseModel):
     high_consumption_hours: conlist(
@@ -114,6 +148,35 @@ class PeakHour(BaseModel):
 
 class WeatherData(BaseModel):
     out_temp: float = 10.0
+
+class ProgramFinishedDelivery(BaseModel):
+    """ `program_finished` on a heater_switches entry: when and to whom the 'program finished' notification
+        is sent. The keys have the names and meaning of the `send_notification` keys of notify_mobiles. """
+
+    deliver: Literal['now', 'morning', 'daytime'] = 'morning'
+    also_if_not_home: bool = True
+    only_when_away: bool = False
+    wait_until_home: bool = False
+    max_wait_hours: Optional[float] = Field(default = None, ge = 0, allow_inf_nan = False)   # None: the notify app's own
+
+    @model_validator(mode='before')
+    @classmethod
+    def _null_means_default(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: val for key, val in value.items() if val is not None}
+        return value
+
+    def send_kwargs(self) -> Dict[str, Any]:
+        """ The keys for send_notification; the last three only when they are used. """
+        kwargs: Dict[str, Any] = {'also_if_not_home': self.also_if_not_home, 'deliver': self.deliver}
+        if self.only_when_away:
+            kwargs['only_when_away'] = True
+        if self.wait_until_home:
+            kwargs['wait_until_home'] = True
+        if self.max_wait_hours is not None:
+            kwargs['max_wait_hours'] = self.max_wait_hours
+        return kwargs
+
 
 class HeaterBlock(BaseModel):
     heater: str | None = None
@@ -153,11 +216,15 @@ class HeaterBlock(BaseModel):
     notify_when_finished: bool = False
     notify_title: Optional[str] = None      # None: the switch entity id
     notify_message: Optional[str] = None    # None: 'Consumption finished'
+    program_finished: ProgramFinishedDelivery = Field(default_factory=ProgramFinishedDelivery)
     start_threshold: float = 100
     stop_threshold: float = 15
     start_duration: int = 30
     stop_duration: int = 30
     turn_back_on_after: int = 60
+    # Set while a finished appliance is kept off (turn_off_appliance), so a reload does not turn it on.
+    # The time it is turned on again; far in the future for turn_back_on_after 0.
+    off_by_finish_until: Optional[datetime] = None
 
     ConsumptionData: Dict[int, Dict[int, TempConsumption]] = Field(default_factory=dict)
     prev_consumption: float = 0.0
@@ -235,6 +302,8 @@ class CarOptions(BaseModel):
         electricalManagement.py. The defaults there depend on the car type. """
     wake_when_stale: bool = True
     unlink_grace_minutes: float = Field(default = 0, allow_inf_nan = False)
+    refresh_when_due_minutes: float = Field(default = 10, allow_inf_nan = False)
+    charge_error_minutes: float = Field(default = 30, gt = 0, allow_inf_nan = False)
 
 class ChargingQueueItem(BaseModel):
     vehicle_id: str

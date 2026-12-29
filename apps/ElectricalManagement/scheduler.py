@@ -9,7 +9,7 @@ from pydantic_models import ChargingQueueItem, WattSlot
 from registry import Registry
 from utils import NO_TOMORROW_PRICES_WINDOW, cancel_timer_handler, get_next_runtime_aware, price_now_or_inf, slot_index_now, to_float_or_none
 
-LOW_PRICE_PATH_WINDOW = ("09:00:00", "14:00:00")   # without tomorrow's prices a low price is charging time here
+LOW_PRICE_PATH_WINDOW = NO_TOMORROW_PRICES_WINDOW   # without tomorrow's prices a low price is charging time here (06:00-15:00)
 INFO_UPDATE_DELAY_SECONDS = 3   # lets several queue changes in a row end in one update
 INFOTEXT_MAX_LENGTH = 255       # the most a Home Assistant input_text can hold
 INFOTEXT_NOTHING_PLANNED = "No planned charging"
@@ -112,6 +112,11 @@ class Scheduler:
         """ Return the first queue item that belongs to *vehicle_id* or ``None`` """
 
         return next((c for c in self.chargingQueue if c.vehicle_id == vehicle_id), None)
+
+    def isQueued(self, vehicle_id: str) -> bool:
+        """ True when *vehicle_id* has an entry in the charge queue (a plan, or waiting for prices) """
+
+        return self._entry_for(vehicle_id) is not None
 
     def _vehicle_priority_map(self) -> dict[str, int]:
         """ A lookup table that maps every vehicle_id that is currently in the *charging* queue to its `priority` value. """
@@ -578,5 +583,6 @@ class Scheduler:
                 message_title = "🔋 Charge Queue",
                 message_recipient = self.recipients,
                 also_if_not_home = True,
+                deliver = 'morning',
                 data = {"tag": "chargequeue"},
             )

@@ -12,6 +12,7 @@ import importlib.util
 import copy
 
 import bisect
+import uuid
 from datetime import datetime, timedelta, time as dt_time
 from typing import Any, List, Tuple, Iterable, Optional
 
@@ -40,16 +41,17 @@ from utils import (
     floor_even,
     to_float_or_none,
     ModeTranslations,
-    UNAVAIL
+    UNAVAIL,
+    critical_notification_data,
 )
 from registry import Registry
 from scheduler import Scheduler
-from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES
-from electrical_chargers import Charger, Tesla_charger, Audi_charger, Easee, Onboard_charger
+from electrical_cars import Car, Tesla_car, Audi_car, STALE_DATA_MINUTES, DEFAULT_REFRESH_WHEN_DUE_MINUTES, DEFAULT_CHARGE_ERROR_MINUTES
+from electrical_chargers import Charger, Tesla_charger, Audi_charger, Easee, Onboard_charger, DEFAULT_LINK_MAX_ROUNDS
 from electrical_heater import Heater, Climate, On_off_switch, ClimateCommanderHeater
-from guest import DEFAULT_GUEST_REMOVE_AFTER_MINUTES
+from guest import DEFAULT_GUEST_REMOVE_AFTER_MINUTES, DEFAULT_GUEST_RESUME_MINUTES
 
-__version__ = "1.0.5"
+__version__ = "1.1.0"
 
 MAX_TEMP_DIFFERENCE = 5
 MAX_CONSUMPTION_RATIO_DIFFERENCE = 3
@@ -99,6 +101,11 @@ UNDER_TARGET_LAST_MINUTES = 3
 # charging queue
 START_CHARGING_MIN_AVAILABLE_WH = 1300
 START_NEXT_CHARGER_MIN_AVAILABLE_WH = 1600
+
+# Agent gateway (`agent_gateway`, see _ask_agent): the gateway answers within its own timeout (normally 15 min);
+# if it never calls back, the default decision is used after this many minutes.
+AGENT_GATEWAY_SAFETY_MINUTES = 20
+CHARGE_ERROR_CHOICES = ('notify_critical', 'notify_normal', 'skip')
 START_CHARGING_MIN_REMAINING_MINUTES = 3
 FIND_NEXT_CHARGER_EVERY_N_CHECKS = 5
 # heaters
@@ -180,7 +187,7 @@ EASEE_SPECS: List[Tuple[str, str, str]] = [
     ('session_energy',          'sensor',   '_energy_added'),
     ('voltage',                 'sensor',   '_voltage'),
     ('max_charger_limit',       'sensor',   '_max_charger_limit'),
-    ('idle_current',            'sensor',   '_idle_current'),
+    ('idle_current',            'switch',   '_idle_current'),
 ]
 
 # Config keys that override persisted values when given (config > persisted > autodiscovered)
@@ -195,21 +202,12 @@ COMMON_CHARGER_KEYS: Tuple[str, ...] = (
     'maxChargerAmpere', 'volts', 'phases'
 )
 
-HEATER_COMMON_KEYS: Tuple[str, ...] = (
-    'consumptionSensor', 'validConsumptionSensor', 'kWhconsumptionSensor',
-    'max_continuous_hours', 'on_for_minimum', 'pricedrop',
-    'pricedifference_increase', 'vacation', 'automate', 'recipient',
-    'notify_when_finished', 'notify_title', 'notify_message', 'turn_off_after', 'turn_off_before',
-    'start_threshold', 'stop_threshold', 'start_duration', 'stop_duration', 'turn_back_on_after'
-)
-
-CLIMATE_KEYS: Tuple[str, ...] = (
-    'indoor_sensor_temp', 'target_indoor_input', 'target_indoor_temp', 'target_heater_input',
-    'target_heater_temp', 'window_temp', 'window_offset', 'save_temp_offset', 'save_temp',
-    'vacation_temp', 'rain_level', 'anemometer_speed', 'getting_cold', 'priceincrease',
-    'low_price_max_continuous_hours',
-    'windowsensors', 'daytime_savings', 'temperatures'
-)
+# HeaterBlock fields that are learned or runtime state: kept from the saved block at every start.
+# Every other field is configuration and is built again from the YAML entry and the defaults.
+HEATER_STATE_FIELDS: Tuple[str, ...] = ('ConsumptionData', 'prev_consumption', 'time_to_save', 'off_by_finish_until')
+# Configuration set by the code, not read from the entry under the same name
+# (heater = the entity id, cc_app = the entry's `app`, normal_power = `power`).
+HEATER_CODE_FIELDS: Tuple[str, ...] = ('heater', 'cc_app', 'normal_power')
 
 HIGH_CONSUMPTION_HOUR_MIN = 6
 HIGH_CONSUMPTION_HOUR_MAX = 22
@@ -314,7 +312,8 @@ def set_validated(ADapi, block, key: str, value) -> bool:
 
 
 def car_option(ADapi, cfg: dict, car_name: str, key: str, default):
-    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`), checked against CarOptions.
+    """ One config-only car key (`wake_when_stale`, `unlink_grace_minutes`, `refresh_when_due_minutes`,
+        `charge_error_minutes`), checked against CarOptions.
         A missing or empty key gives the default. A value that is not valid gives an ERROR naming the
         key, and the default is used: bool() read the string "false" as true, and float() of a
         non-number stopped the app at startup. """
@@ -428,10 +427,10 @@ class ElectricalUsage(ad.ADBase):
         self.notify_overconsumption_when_away: bool = 'notify_overconsumption_also_when_away' in opts
         self.notify_overconsumption: bool = 'notify_overconsumption' in opts or self.notify_overconsumption_when_away
         self.pause_charging: bool = 'pause_charging' in opts
+        self.notify_charge_error: bool = 'notify_charge_error' in opts
 
         # +0.01 epsilon: keeps "x < max - buffer" strict when sensors report exactly the limit.
         self.buffer = self.cfg.buffer + 0.01
-        self.max_kwh_goal = self.cfg.max_kwh_goal
 
         # Variables for different calculations
         self.accumulated_unavailable:int = 0
@@ -481,6 +480,10 @@ class ElectricalUsage(ad.ADBase):
                 )
         else:
             self.notify_app = Notify_Mobiles(self.ADapi, self.HASS_namespace)
+
+        # Decisions that need an agent are asked from this app (an agent gateway) when configured; see _ask_agent.
+        self.agent_gateway_name = self.cfg.agent_gateway
+        self._agent_requests:dict = {}
 
         self.home_name = self.cfg.home_name
 
@@ -548,8 +551,15 @@ class ElectricalUsage(ad.ADBase):
             log = lambda message, level: self.ADapi.log(message, level = level)
         )
 
-        if self._persistence.max_usage.max_kwh_usage_pr_hour == 0:
-            self._persistence.max_usage.max_kwh_usage_pr_hour = self.max_kwh_goal
+        this_month = self.ADapi.datetime(aware = True).month
+        usage = self._persistence.max_usage
+        if usage.max_kwh_usage_pr_hour == 0:
+            usage.max_kwh_usage_pr_hour = self.cfg.goal_for_month(this_month)
+            usage.month = this_month
+        elif usage.month == 0:
+            usage.month = this_month    # saved before the month was stored: keep the cap
+        elif usage.month != this_month:
+            self._start_new_month(this_month)   # AppDaemon was stopped over a month change
 
     def _build_scheduler(self):
         # chargingQueue and available_watt are handed over BY REFERENCE: the scheduler and this
@@ -736,7 +746,9 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, carName, 'wake_when_stale', True), # config only, see Car docstring
                 unlink_grace_minutes = car_option(self.ADapi, cfg, carName, 'unlink_grace_minutes', STALE_DATA_MINUTES),
+                refresh_when_due_minutes = car_option(self.ADapi, cfg, carName, 'refresh_when_due_minutes', DEFAULT_REFRESH_WHEN_DUE_MINUTES),
             )
+            tesla_car.charge_error_minutes = car_option(self.ADapi, cfg, carName, 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[tesla_car.vehicle_id] = tesla_car
             if tesla_car.vehicle_id == carName:
                 self._vehicle_id_missing = True
@@ -820,6 +832,7 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, carName, 'wake_when_stale', True), # config only, see Car docstring
             )
+            audi_car.charge_error_minutes = car_option(self.ADapi, cfg, carName, 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[audi_car.vehicle_id] = audi_car
 
             # The charger reads its own copy of the config: the car merge above wrote the plug
@@ -902,6 +915,7 @@ class ElectricalUsage(ad.ADBase):
                 charging_scheduler = self.charging_scheduler,
                 wake_when_stale = car_option(self.ADapi, cfg, cfg['carName'], 'wake_when_stale', True), # config only, see Car docstring
             )
+            car.charge_error_minutes = car_option(self.ADapi, cfg, cfg['carName'], 'charge_error_minutes', DEFAULT_CHARGE_ERROR_MINUTES)
             self.cars[cfg['carName']] = car
 
             persisted_charger = self._persistence.charger.get(cfg['carName'])
@@ -977,6 +991,34 @@ class ElectricalUsage(ad.ADBase):
                 )
                 guest_remove_after_minutes = DEFAULT_GUEST_REMOVE_AFTER_MINUTES
 
+            # Config only: minutes after `completed` in which a guest that charges again is planned again, 0 = never.
+            guest_resume_minutes = cfg.get('guest_resume_minutes', DEFAULT_GUEST_RESUME_MINUTES)
+            try:
+                guest_resume_minutes = int(guest_resume_minutes)
+                if guest_resume_minutes < 0:
+                    raise ValueError("below 0")
+            except (ValueError, TypeError):
+                self.ADapi.log(
+                    f"{charger}: guest_resume_minutes '{cfg.get('guest_resume_minutes')}' is not a whole number >= 0. "
+                    f"Using {DEFAULT_GUEST_RESUME_MINUTES}.",
+                    level = 'WARNING'
+                )
+                guest_resume_minutes = DEFAULT_GUEST_RESUME_MINUTES
+
+            # Config only: wake-up / force-update rounds (10 min apart) per cable event, 0 = no limit.
+            link_max_rounds = cfg.get('link_max_rounds', DEFAULT_LINK_MAX_ROUNDS)
+            try:
+                link_max_rounds = int(link_max_rounds)
+                if link_max_rounds < 0:
+                    raise ValueError("below 0")
+            except (ValueError, TypeError):
+                self.ADapi.log(
+                    f"{charger}: link_max_rounds '{cfg.get('link_max_rounds')}' is not a whole number >= 0. "
+                    f"Using {DEFAULT_LINK_MAX_ROUNDS}.",
+                    level = 'WARNING'
+                )
+                link_max_rounds = DEFAULT_LINK_MAX_ROUNDS
+
             # all_cars() is a live dict view: cars added later (guests) are visible to the Easee.
             easee = Easee(
                 api = self,
@@ -988,6 +1030,8 @@ class ElectricalUsage(ad.ADBase):
                 notify_app = self.notify_app,
                 recipients = self.recipients,
                 guest_remove_after_minutes = guest_remove_after_minutes,
+                link_max_rounds = link_max_rounds,
+                guest_resume_minutes = guest_resume_minutes,
             )
             self.chargers[easee.charger_id] = easee
 
@@ -1014,58 +1058,45 @@ class ElectricalUsage(ad.ADBase):
             self.ADapi.log(f"Not able to read {value} as a time. Use the format 'HH:MM:SS'.", level = 'WARNING')
             return None
 
-    def _merge_heater_cfg(self, heater_cfg: dict, persisted_heater, main_vacation_sensor) -> bool:
-        """ Copies the common keys from the YAML onto the persisted block. A key that is not in the
-            YAML keeps its saved value (also `vacation`: a saved false/null is not repaired any more). """
+    def _build_heater_block(
+        self, cfg: dict, defaults: dict, entity: str, power_default: float, skip: Tuple[str, ...] = ()
+    ) -> bool:
+        """ owner: the settings of a heater entry follow the YAML at every start. The configuration is built
+            from the defaults (what a new block gets) with the entry's keys on top, so a key removed from
+            the entry goes back to its default. Learned and runtime data (HEATER_STATE_FIELDS) is copied
+            from the saved block. A wrong value in the entry is ignored with a WARNING and the saved value
+            (for a new block the default) is used. `skip`: fields not read from the entry.
+            Stores the block and returns True when it is new or its configuration changed. """
 
-        value_changed = False
-        if persisted_heater:
-            for key in HEATER_COMMON_KEYS:
-                value = getattr(persisted_heater, key, None)
-                if key in ('turn_off_after', 'turn_off_before'):
-                    if heater_cfg.get(key) is not None:
-                        new_time = self._to_time(heater_cfg[key])
-                        if new_time is not None and value != new_time:
-                            setattr(persisted_heater, key, new_time)
-                            value_changed = True
-                    continue
-                if key in heater_cfg and heater_cfg[key] is not None:
-                    if set_validated(self.ADapi, persisted_heater, key, heater_cfg[key]):
-                        value_changed = True
-                    continue
+        saved = self._persistence.heater.get(entity)
+        block = HeaterBlock(**defaults)
+        for key in HeaterBlock.model_fields:
+            value = cfg.get(key)
+            if key in HEATER_STATE_FIELDS or key in HEATER_CODE_FIELDS or key in skip or value is None:
+                continue
+            if key in ('turn_off_after', 'turn_off_before'):
+                # A value that can not be read as a time: no automatic turn-off (WARNING from _to_time).
+                setattr(block, key, self._to_time(value))
+                continue
+            if saved is not None:
+                setattr(block, key, getattr(saved, key))
+            set_validated(self.ADapi, block, key, value)
+        self._apply_power(block, cfg, power_default, entity)
+        if saved is None:
+            self._persistence.heater[entity] = block
+            return True
 
-            # A sensor added to a saved heater: validConsumptionSensor was only set when the block was created.
-            sensor = heater_cfg.get('consumptionSensor')
-            if sensor and sensor == persisted_heater.consumptionSensor and not persisted_heater.validConsumptionSensor:
-                persisted_heater.validConsumptionSensor = True
-                value_changed = True
-
-        return value_changed
-
-    def _merge_climate_cfg(self, heater_cfg: dict, persisted_heater) -> bool:
-        value_changed = False
-        if persisted_heater:
-            for key in CLIMATE_KEYS:
-                value = getattr(persisted_heater, key, None)
-                if key == 'target_heater_input' and 'target_indoor_input' in heater_cfg:
-                    if value is None:
-                        if key not in heater_cfg or heater_cfg[key] is None:
-                            if set_validated(self.ADapi, persisted_heater, key, heater_cfg['target_indoor_input']):
-                                value_changed = True
-
-                            continue
-                if key == 'target_heater_temp' and 'target_indoor_temp' in heater_cfg:
-                    if value is None:
-                        if key not in heater_cfg or heater_cfg[key] is None:
-                            if set_validated(self.ADapi, persisted_heater, key, heater_cfg['target_indoor_temp']):
-                                value_changed = True
-                            continue
-                if key in heater_cfg and heater_cfg[key] is not None:
-                    if set_validated(self.ADapi, persisted_heater, key, heater_cfg[key]):
-                        value_changed = True
-                    continue
-
-        return value_changed
+        for key in HEATER_STATE_FIELDS:
+            setattr(block, key, getattr(saved, key))
+        if saved.vacation_keep_off != block.vacation_keep_off:
+            self.ADapi.log(
+                f"{entity}: vacation_keep_off is now {block.vacation_keep_off} (saved: {saved.vacation_keep_off}).",
+                level = 'INFO'
+            )
+        state = set(HEATER_STATE_FIELDS)
+        changed = saved.model_dump(exclude = state) != block.model_dump(exclude = state)
+        self._persistence.heater[entity] = block
+        return changed
 
     def _ensure_sensor(
         self, heater_name: str, namespace: str, suffixes: List[str]
@@ -1106,7 +1137,7 @@ class ElectricalUsage(ad.ADBase):
     def _apply_power(self, block, cfg: dict, default: float, entity: str) -> None:
         """ normal_power (W) is the `power` key from the YAML. It is not learned from the consumption
             sensor any more (learning only ever went up, and an old bug stored the sum of several heaters).
-            Without `power` the stored value is kept, or the default is used when nothing is stored. """
+            Without `power` the default is used. """
 
         power = cfg.get('power')
         if power is not None:
@@ -1115,15 +1146,14 @@ class ElectricalUsage(ad.ADBase):
                 return
             except (TypeError, ValueError):
                 self.ADapi.log(f"{entity}: 'power' must be a number of watts, got {power}.", level = 'WARNING')
-        if not block.normal_power or block.normal_power < 30:
-            block.normal_power = default
+        block.normal_power = default
         self._missing_power.append(f"{entity} ({round(block.normal_power)} W)")
 
     def _warn_missing_power(self) -> None:
         if self._missing_power:
             self.ADapi.log(
                 "Set 'power' (the heater's rated watts) for: " + ", ".join(self._missing_power) +
-                ". Without it the stored or default value in brackets is used.",
+                ". Without it the default value in brackets is used.",
                 level = 'WARNING'
             )
             self._missing_power = []
@@ -1151,49 +1181,23 @@ class ElectricalUsage(ad.ADBase):
                 continue
             heater_name = heater_entity.replace('climate.', '')
 
-            print_save_hours = False
-            persisted_heater = self._persistence.heater.get(heater_entity)
-            if not persisted_heater:
-                validConsumptionSensor = self._add_heater_missing(heater_cfg, heater_name, namespace)
-                defaults: dict[str, Any] = {
-                    **heater_defaults(validConsumptionSensor, main_vacation_sensor, self.automate, self.recipients),
-                    'indoor_sensor_temp':             heater_cfg.get('indoor_sensor_temp',None),
-                    'target_indoor_input':            heater_cfg.get('target_indoor_input',None),
-                    'target_indoor_temp':             heater_cfg.get('target_indoor_temp',23),
-                    'target_heater_input':            heater_cfg.get('target_heater_input',None),
-                    'target_heater_temp':             heater_cfg.get('target_heater_temp',23),
-                    'window_temp':                    heater_cfg.get('window_temp',None),
-                    'window_offset':                  heater_cfg.get('window_offset',-3),
-                    'save_temp_offset':               heater_cfg.get('save_temp_offset',None),
-                    'save_temp':                      heater_cfg.get('save_temp',None),
-                    'vacation_temp':                  heater_cfg.get('vacation_temp',None),
-                    'rain_level':                     heater_cfg.get('rain_level',3),
-                    'anemometer_speed':               heater_cfg.get('anemometer_speed',40),
-                    'getting_cold':                   heater_cfg.get('getting_cold',18),
-                    'priceincrease':                  heater_cfg.get('priceincrease',1),
-                    'low_price_max_continuous_hours': heater_cfg.get('low_price_max_continuous_hours',None),
-                    'windowsensors':                  heater_cfg.get('windowsensors',[]),
-                    'daytime_savings':                heater_cfg.get('daytime_savings',[]),
-                    'temperatures':                   heater_cfg.get('temperatures',[]),
-                }
-                for k, v in defaults.items():
-                    if k not in heater_cfg:
-                        heater_cfg[k] = v
-
-                self._persistence.heater[heater_entity] = HeaterBlock(**heater_cfg)
-                print_save_hours = True
-
-            self._apply_power(self._persistence.heater[heater_entity], heater_cfg, DEFAULT_CLIMATE_POWER, heater_entity)
-            value_changed = self._merge_heater_cfg(heater_cfg, persisted_heater, main_vacation_sensor)
-            value_change2 = self._merge_climate_cfg(heater_cfg, persisted_heater)
-            if value_changed or value_change2:
-                print_save_hours = True
-
             heater_options = heater_cfg.get('options') or []
+            validConsumptionSensor = self._add_heater_missing(heater_cfg, heater_name, namespace)
+            defaults: dict[str, Any] = {
+                **heater_defaults(validConsumptionSensor, main_vacation_sensor, self.automate, self.recipients),
+                'heater':                         heater_entity,
+                'target_indoor_temp':             23,
+                'target_heater_input':            heater_cfg.get('target_indoor_input'),
+                'target_heater_temp':             23,
+                'windowsensors':                  [],
+                'daytime_savings':                [],
+                'temperatures':                   [],
+                'vacation_keep_off':              'vacation_keep_off' in heater_options,
+            }
+            print_save_hours = self._build_heater_block(heater_cfg, defaults, heater_entity, DEFAULT_CLIMATE_POWER)
+
             if 'print_save_hours' in heater_options:
                 print_save_hours = True
-            if 'vacation_keep_off' in heater_options:
-                self._persistence.heater[heater_entity].vacation_keep_off = True
 
             climate = Climate(
                 api = self.ADapi,
@@ -1235,33 +1239,51 @@ class ElectricalUsage(ad.ADBase):
         self._cc_pending = [cfg for cfg in self._cc_pending if not self._try_add_cc_heater(cfg)]
         self._warn_missing_power()
         if not self._cc_pending:
+            # Every entry is known now: drop the saved blocks of removed entries (kept while waiting).
+            self._refresh_heaters()
             return
         if self._cc_retries < CC_MAX_RETRIES:
             self.ADapi.run_in(self._retry_cc_heaters, CC_RETRY_SECONDS)
             return
         for cfg in self._cc_pending:
+            climate = cfg.get('climate') or cfg.get('heater')
+            if climate and self._cc_app_running(cfg['app']):
+                # owner: the app runs without this climate: it was removed from the app, so it is removed here
+                # too (its saved block is dropped by _refresh_heaters below).
+                self.ADapi.log(
+                    f"ClimateCommander app '{cfg['app']}' has no device {climate}. Its climate_commander entry is ignored.",
+                    level = 'WARNING'
+                )
+                continue
             self.ADapi.log(
                 f"ClimateCommander app '{cfg['app']}' was not found. Add 'climate:' with the entity id to its "
                 "climate_commander entry, or check the app name.",
                 level = 'WARNING'
             )
+        # Entries of apps that do not run stay unknown; the rest is settled.
+        self._cc_pending = [cfg for cfg in self._cc_pending if not self._cc_app_running(cfg['app'])]
+        self._refresh_heaters()
 
-    def _cc_device(self, cc_cfg: dict):
-        app = self.ADapi.get_app(cc_cfg['app'])
-        if app is None or not hasattr(app, 'get_device'):
-            return None
-        return app.get_device(cc_cfg.get('climate') or cc_cfg.get('heater'))
+    def _cc_app_running(self, name) -> bool:
+        app = self.ADapi.get_app(name)
+        return app is not None and hasattr(app, 'get_device')
+
+    def _drop_heater_block(self, entity: str) -> None:
+        if self._persistence.heater.pop(entity, None) is not None:
+            self.ADapi.log(f"{entity} is no longer configured. Its saved data is removed.", level = 'INFO')
 
     def _try_add_cc_heater(self, cc_cfg: dict) -> bool:
-        """ Creates the ClimateCommanderHeater. False when the entity id is not known yet. """
+        """ Creates the ClimateCommanderHeater. False when the entity id is not known yet, or when the app is
+            running without that device (it may still be starting; _retry_cc_heaters gives up later). """
 
         cc_cfg = dict(cc_cfg)   # do not change self.args
-        device = self._cc_device(cc_cfg)
         heater_entity = cc_cfg.get('climate') or cc_cfg.get('heater')
+        app_running = self._cc_app_running(cc_cfg['app'])
+        device = self.ADapi.get_app(cc_cfg['app']).get_device(heater_entity) if app_running else None
         if device is not None:
             heater_entity = device.heater
             namespace = device.namespace
-        elif heater_entity:
+        elif heater_entity and not app_running:
             namespace = cc_cfg.get('namespace', self.HASS_namespace)
         else:
             return False
@@ -1269,38 +1291,31 @@ class ElectricalUsage(ad.ADBase):
             self.ADapi.log(f"{heater_entity} is configured twice in ElectricalManagement. The second is skipped.", level = 'WARNING')
             return True
 
+        saved = self._persistence.heater.get(heater_entity)
+        # vacation and daytime_savings come from the device. Not found yet (app not running): keep the saved ones.
+        vacation = self._cc_main_vacation_sensor
         if device is not None:
-            if device.vacation_entity is not None and 'vacation' not in cc_cfg:
-                cc_cfg['vacation'] = device.vacation_entity
+            if device.vacation_entity is not None:
+                vacation = device.vacation_entity
             cc_cfg['daytime_savings'] = device.daytime_savings
+        elif saved is not None:
+            vacation = saved.vacation
+            if cc_cfg.get('daytime_savings') is None:
+                cc_cfg['daytime_savings'] = saved.daytime_savings
         heater_name = heater_entity.replace('climate.', '')
-        print_save_hours = False
-        persisted_heater = self._persistence.heater.get(heater_entity)
-        if not persisted_heater:
-            validConsumptionSensor = self._add_heater_missing(cc_cfg, heater_name, namespace)
-            defaults: dict[str, Any] = {
-                **heater_defaults(validConsumptionSensor, self._cc_main_vacation_sensor, self.automate, self.recipients),
-                'heater':                         heater_entity,
-                'priceincrease':                  cc_cfg.get('priceincrease', 1),
-                'low_price_max_continuous_hours': cc_cfg.get('low_price_max_continuous_hours', None),
-                'daytime_savings':                cc_cfg.get('daytime_savings', []),
-            }
-            for k, v in defaults.items():
-                if k not in cc_cfg:
-                    cc_cfg[k] = v
-            self._persistence.heater[heater_entity] = HeaterBlock(**cc_cfg)
-            print_save_hours = True
-        else:
-            if self._merge_heater_cfg(cc_cfg, persisted_heater, self._cc_main_vacation_sensor):
-                print_save_hours = True
-            for key in ('priceincrease', 'low_price_max_continuous_hours', 'daytime_savings', 'vacation'):
-                if cc_cfg.get(key) is not None and set_validated(self.ADapi, persisted_heater, key, cc_cfg[key]):
-                    print_save_hours = True
+        validConsumptionSensor = self._add_heater_missing(cc_cfg, heater_name, namespace)
+        defaults: dict[str, Any] = {
+            **heater_defaults(validConsumptionSensor, vacation, self.automate, self.recipients),
+            'heater':                         heater_entity,
+            'cc_app':                         cc_cfg['app'],
+            'daytime_savings':                [],
+            # Windows, temperatures, notifications and vacation_keep_off belong to ClimateCommander
+            'windowsensors':                  None,
+        }
+        print_save_hours = self._build_heater_block(
+            cc_cfg, defaults, heater_entity, DEFAULT_CLIMATE_POWER, skip = ('windowsensors', 'vacation_keep_off')
+        )
         block = self._persistence.heater[heater_entity]
-        self._apply_power(block, cc_cfg, DEFAULT_CLIMATE_POWER, heater_entity)
-        block.cc_app = cc_cfg['app']
-        # Windows, temperatures and notifications belong to ClimateCommander
-        block.windowsensors = None
 
         if 'print_save_hours' in (cc_cfg.get('options') or []):
             print_save_hours = True
@@ -1338,41 +1353,19 @@ class ElectricalUsage(ad.ADBase):
                 continue
             heater_name = heater_entity.replace('switch.', '')
 
-            print_save_hours = False
-            persisted_heater = self._persistence.heater.get(heater_entity)
-            if not persisted_heater:
-                validConsumptionSensor = self._add_heater_missing(switch_cfg, heater_name, namespace)
-                defaults: dict[str, Any] = {
-                    **heater_defaults(validConsumptionSensor, main_vacation_sensor, self.automate, self.recipients),
-                    'daytime_savings':                switch_cfg.get('daytime_savings',[]),
-                    'turn_off_after':                 switch_cfg.get('turn_off_after', '22:00:00'),
-                    'turn_off_before':                switch_cfg.get('turn_off_before', '07:00:00'),
-                    'notify_when_finished':           switch_cfg.get('notify_when_finished', False),
-                    'notify_title':                   switch_cfg.get('notify_title'),
-                    'notify_message':                 switch_cfg.get('notify_message'),
-                    'start_threshold':                switch_cfg.get('start_threshold', 100),
-                    'stop_threshold':                 switch_cfg.get('stop_threshold', 15),
-                    'start_duration':                 switch_cfg.get('start_duration', 30),
-                    'stop_duration':                  switch_cfg.get('stop_duration', 30),
-                    'turn_back_on_after':             switch_cfg.get('turn_back_on_after', 60),
-                }
-                for k, v in defaults.items():
-                    if k not in switch_cfg:
-                        switch_cfg[k] = v
-
-                self._persistence.heater[heater_entity] = HeaterBlock(**switch_cfg)
-                print_save_hours = True
-
-            self._apply_power(self._persistence.heater[heater_entity], switch_cfg, DEFAULT_SWITCH_POWER, heater_entity)
-            value_changed = self._merge_heater_cfg(switch_cfg, persisted_heater, main_vacation_sensor)
-            if value_changed:
-                print_save_hours = True
-
             switch_options = switch_cfg.get('options') or []
+            validConsumptionSensor = self._add_heater_missing(switch_cfg, heater_name, namespace)
+            defaults: dict[str, Any] = {
+                **heater_defaults(validConsumptionSensor, main_vacation_sensor, self.automate, self.recipients),
+                'daytime_savings':                [],
+                'turn_off_after':                 '22:00:00',
+                'turn_off_before':                '07:00:00',
+                'vacation_keep_off':              'vacation_keep_off' in switch_options,
+            }
+            print_save_hours = self._build_heater_block(switch_cfg, defaults, heater_entity, DEFAULT_SWITCH_POWER)
+
             if 'print_save_hours' in switch_options:
                 print_save_hours = True
-            if 'vacation_keep_off' in switch_options:
-                self._persistence.heater[heater_entity].vacation_keep_off = True
 
             switch = On_off_switch(
                 api = self.ADapi,
@@ -1427,8 +1420,9 @@ class ElectricalUsage(ad.ADBase):
                 self.available_Wh = NO_SENSOR_AVAILABLE_WH # Set a trick fixed value since sensors are missing.
                 runtime = get_next_runtime_aware(startTime = now, offset_seconds = 0, delta_in_seconds = QUEUE_RUNNER_INTERVAL)
                 self.ADapi.run_every(self.checkChargingQueue, runtime, QUEUE_RUNNER_INTERVAL)
-                # Without the sensors there is no per-minute runner, and an Easee is checked every minute.
-                if any(isinstance(charger, Easee) for charger in self.all_chargers()):
+                # Without the sensors there is no per-minute runner, and an Easee and a Tesla's own charger
+                # are checked every minute (Charger.check_unlinked).
+                if any(isinstance(charger, (Easee, Tesla_charger)) for charger in self.all_chargers()):
                     runtime = get_next_runtime_aware(startTime = now, offset_seconds = USAGE_RUNNER_OFFSET_SECONDS,
                                                      delta_in_seconds = USAGE_RUNNER_INTERVAL)
                     self.ADapi.run_every(self._check_unlinked_chargers, runtime, USAGE_RUNNER_INTERVAL)
@@ -1546,7 +1540,7 @@ class ElectricalUsage(ad.ADBase):
         return self.chargers.values()
 
     def _connect_car_and_charger(self, car) -> None:
-        """ Finds charger that car is connected to """
+        """ Finds charger that car is connected to. """
 
         if car.isConnected():
             ChargingState = car.getCarChargerState()
@@ -1625,7 +1619,9 @@ class ElectricalUsage(ad.ADBase):
                                         available_Wh = self.available_Wh)
 
     def _check_unlinked_chargers(self, kwargs = None) -> None:
-        """ Every minute: chargers that can charge with no car linked check for that. """
+        """ Every minute: chargers that can charge with no car linked check for that, and a Tesla's own
+            charger links its car back and asks it for data when it is due with no charging state.
+            Then the charge error watch (option `notify_charge_error`). """
 
         for charger in self.all_chargers():
             # One charger that fails must not stop the other chargers or the kWh check.
@@ -1633,6 +1629,131 @@ class ElectricalUsage(ad.ADBase):
                 charger.check_unlinked()
             except Exception as e:
                 self.ADapi.log(f"{charger.charger} could not check for a missing car link: {e}", level = 'ERROR')
+        self._check_charge_errors()
+
+    def _check_charge_errors(self) -> None:
+        """ Option `notify_charge_error`: one critical notification per car that the app keeps trying to
+            start but that does not charge (Car.charge_error_check). Guest cars are left out. """
+
+        if not self.notify_charge_error:
+            return
+        for car in list(self.all_cars()):
+            if getattr(car, 'is_guest', False):
+                continue
+            try:
+                facts = car.charge_error_check()
+            except Exception as e:
+                self.ADapi.log(f"{car.carName} could not check for a charge error: {e}", level = 'ERROR')
+                continue
+            if facts:
+                self._notify_charge_error(facts)
+
+    def _notify_charge_error(self, facts:dict) -> None:
+        """ The car does not answer the start commands. The notification is critical by default; with an
+            agent gateway the agent may send it critical, as a normal notification, or skip it, and may
+            give its own text. """
+
+        state = facts['car_state'] or facts['charger_state']
+        message = (
+            f"{facts['car']} is not charging. Charging was started {facts['minutes_trying']} minutes ago, "
+            f"but the car still reports {state}. Try to unplug the cable and plug it in again."
+        )
+        self.ADapi.log(message, level = 'WARNING')
+        self._ask_agent(
+            kind = 'charge_error',
+            context = dict(facts, message = message),
+            choices = list(CHARGE_ERROR_CHOICES),
+            default = 'notify_critical',
+            on_decision = self._charge_error_decided,
+            message = message,
+        )
+
+    def _charge_error_decided(self, decision:str, extra:dict, message:str) -> None:
+        if decision == 'skip':
+            self.ADapi.log(f"Charge error notification skipped by the agent: {extra.get('reason') or 'no reason given'}", level = 'INFO')
+            return
+        text = extra.get('message') if isinstance(extra.get('message'), str) and extra.get('message') else message
+        if self.notify_app is None:
+            self.ADapi.log(f"No notify app: charge error notification not sent: {text}", level = 'WARNING')
+            return
+        critical = decision == 'notify_critical'
+        self.notify_app.send_notification(
+            message = text,
+            message_title = "Charging error",
+            message_recipient = list(self.recipients or []),
+            also_if_not_home = False,
+            # The payload is sent as well: a notify app that does not know `critical` still gets it.
+            data = critical_notification_data() if critical else {'clickAction': 'noAction'},
+            **({'critical': True} if critical else {}),
+        )
+
+    def _ask_agent(self, kind:str, context:dict, choices:list, default:str, on_decision, **kwargs) -> None:
+        """ Asks the agent gateway app (`agent_gateway`) to decide between `choices`; `on_decision(decision,
+            extra, **kwargs)` then runs in this app's thread. Only decisions that need an agent come here;
+            normal notifications go straight to notify_app.
+
+            Gateway API (the gateway is its own app, like notify_app):
+                gateway.request(source, kind, context, choices, default, callback)
+            returns at once; the gateway calls callback(decision, extra) once, with `default` when its agent
+            does not answer within the gateway's timeout. A decision that is not in `choices` counts as
+            `default`; `extra` is a dict (e.g. 'message' for a new text, 'reason').
+            Without a gateway, when it is not running or the call raises: `default` at once. If the gateway
+            never calls back, `default` is used after AGENT_GATEWAY_SAFETY_MINUTES. """
+
+        request_id = uuid.uuid4().hex
+        self._agent_requests[request_id] = dict(
+            on_decision = on_decision, kwargs = kwargs, choices = list(choices), default = default,
+            safety = None,
+        )
+        name = getattr(self, 'agent_gateway_name', None)
+        gateway = self.ADapi.get_app(name) if name else None
+        if name and gateway is None:
+            self.ADapi.log(f"agent_gateway '{name}' is not running. Using '{default}' for {kind}.", level = 'WARNING')
+        if gateway is not None:
+            self._agent_requests[request_id]['safety'] = self.ADapi.run_in(
+                self._agent_decision, AGENT_GATEWAY_SAFETY_MINUTES * 60,
+                request_id = request_id, decision = default, extra = {'reason': 'no answer from the agent gateway'},
+            )
+            def callback(decision, extra = None, _rid = request_id):
+                # Called from the gateway's thread: hand over to this app's thread.
+                self.ADapi.run_in(self._agent_decision, 0,
+                    request_id = _rid, decision = decision, extra = extra if isinstance(extra, dict) else {})
+            try:
+                gateway.request(
+                    source = self.name,
+                    kind = kind,
+                    context = context,
+                    choices = list(choices),
+                    default = default,
+                    callback = callback,
+                )
+                return
+            except Exception as e:
+                self.ADapi.log(f"agent_gateway '{name}' failed ({e}). Using '{default}' for {kind}.", level = 'WARNING')
+                cancel_timer_handler(ADapi = self.ADapi, handler = self._agent_requests[request_id]['safety'], name = 'agent_gateway')
+        self._agent_decision({'request_id': request_id, 'decision': default, 'extra': {}})
+
+    def _agent_decision(self, kwargs) -> None:
+        pending = self._agent_requests.pop(kwargs.get('request_id'), None)
+        if pending is None:
+            return      # answered already (a second callback, or the safety timer after the answer)
+        if pending['safety'] is not None:
+            cancel_timer_handler(ADapi = self.ADapi, handler = pending['safety'], name = 'agent_gateway')
+        decision = kwargs.get('decision')
+        if decision not in pending['choices']:
+            decision = pending['default']
+        pending['on_decision'](decision, kwargs.get('extra') or {}, **pending['kwargs'])
+
+    def _start_new_month(self, month: int) -> None:
+        """ Back to the configured max kWh goal of `month` and empty top-3 hours. """
+
+        usage = self._persistence.max_usage
+        goal = self.cfg.goal_for_month(month)
+        self.ADapi.log(f"New month: max kWh usage during one hour is {goal} (was {usage.max_kwh_usage_pr_hour}).", level = 'INFO')
+        usage.max_kwh_usage_pr_hour = goal
+        usage.topUsage = [0, 0, 0]
+        usage.month = month
+        self._save_persistence()
 
     def checkElectricalUsage(self, kwargs) -> None:
         """ Calculate and ajust consumption to stay within kWh limit.
@@ -1642,10 +1763,9 @@ class ElectricalUsage(ad.ADBase):
 
         now = self.ADapi.datetime(aware = True)
         minute = now.minute
-        # Monthly reset of the learned max kWh/h and top-3 hours (open question with owner: keep as is).
-        if now.day == 1 and now.hour == 0 and minute == 0:
-            self._persistence.max_usage.max_kwh_usage_pr_hour = self.max_kwh_goal
-            self._persistence.max_usage.topUsage = [0, 0, 0]
+        # Monthly reset of the learned max kWh/h and top-3 hours, on the first run of a new month.
+        if self._persistence.max_usage.month != now.month:
+            self._start_new_month(now.month)
             return
 
         self._get_current_consumption()
@@ -1928,6 +2048,13 @@ class ElectricalUsage(ad.ADBase):
 
             car_connected_to_charger = True
             ChargingState = car.getCarChargerState()
+            if ChargingState == 'Disconnected' and car.external_charger_holds_car():
+                # A Tesla paused by the external charger reports Disconnected with the cable still in. The
+                # charger it is linked to decides here; the car's unlink grace period handles a car that left.
+                ChargingState = car.connected_charger.getChargingState()
+            elif ChargingState == 'Charging' and car.paused_on_external_charger():
+                # The charger decides here too: it is started in charging time and else left paused.
+                ChargingState = 'awaiting_start'
             if car.connected_charger is None or not ChargingState:
                 # An unlinked car now reports its OWN state (getCarChargerState no longer returns
                 # False without a charger). It must not enter the charger branches below, which
@@ -2000,8 +2127,11 @@ class ElectricalUsage(ad.ADBase):
                         not check_if_charging_time
                         or self.charging_scheduler.isChargingTime(vehicle_id = car.vehicle_id)
                     ):
-                        # Only wake (data update / WAKE_UP) when it is time to charge.
-                        car.wakeMeUp()
+                        # Only wake (data update / WAKE_UP) when it is time to charge, and at most once per
+                        # refresh interval: the link to the car's own charger is kept on NoPower, so this
+                        # branch can now run for as long as the car reports it.
+                        if car.due_refresh_allowed():
+                            car.wakeMeUp()
                     for charger in self.all_chargers():
                         if (
                             charger.connected_vehicle is None
@@ -2104,7 +2234,7 @@ class ElectricalUsage(ad.ADBase):
                     self.ADapi.log(
                         f"Accumulated kWh was unavailable. Estimated: {round(self.last_accumulated_kWh + (self.current_consumption/60000),2)}. "
                         f"Actual: {self.accumulated_kWh}. New error ratio: {self._persistence.max_usage.calculated_difference_on_idle}",
-                        level = 'INFO'
+                        level = 'DEBUG'
                     )
             elif self.accumulated_kWh < self.last_accumulated_kWh:
                 # Any downward step is treated as the hourly reset (open question with owner: keep as is).
@@ -2306,6 +2436,8 @@ class ElectricalUsage(ad.ADBase):
             car = self.registry.get_car(queue_id)
             if car is None or car.connected_charger is None:
                 continue
+            if car.paused_on_external_charger():
+                continue   # nothing to reduce, and a new limit would lift the pause
 
             ampere_charging = car.connected_charger.charger_data.ampereCharging
             if ampere_charging == 0:
@@ -2712,6 +2844,7 @@ class ElectricalUsage(ad.ADBase):
                 "If this is not expected try to increase buffer.",
                 level = 'WARNING'
             )
+            self._notify_max_kwh_raised(avg_top_usage)
         elif (
             avg_top_usage > self._persistence.max_usage.max_kwh_usage_pr_hour - self.buffer
             and consumption != 0
@@ -2719,9 +2852,30 @@ class ElectricalUsage(ad.ADBase):
             self.ADapi.log(
                 f"Consumption last hour: {round(consumption, 3)}. "
                 f"Avg top 3 hours: {round(avg_top_usage, 3)}",
-                level = 'INFO'
+                level = 'DEBUG'
             )
         self._save_persistence()
+
+    def _notify_max_kwh_raised(self, avg_top_usage:float) -> None:
+        """ The stored max kWh for one hour was raised by 5: one notification per raise, with the new max
+            and the average of the three highest hours that passed the old one. A notification that fails
+            must not stop the hourly reset or the kWh check. """
+
+        try:
+            self.notify_app.send_notification(
+                message = (
+                    f"The average of the three highest hours at {self.home_name} is now {round(avg_top_usage, 2)} kWh "
+                    f"and passed the max set. New max kWh usage during one hour is "
+                    f"{self._persistence.max_usage.max_kwh_usage_pr_hour} kWh."
+                ),
+                message_title = "⚡Max kWh usage raised",
+                message_recipient = self.recipients,
+                also_if_not_home = True,
+                deliver = 'daytime',
+                data = {'tag': 'max_kwh_raised'}
+            )
+        except Exception as e:
+            self.ADapi.log(f"Could not send the notification about the raised max kWh usage: {e}", level = 'DEBUG')
 
     def checkHighUsage(self) -> None:
         """ Updates top three max kWh usage pr hour """
@@ -2756,6 +2910,7 @@ class ElectricalUsage(ad.ADBase):
                     "If this is not expected try to increase buffer.",
                     level = 'WARNING'
                 )
+                self._notify_max_kwh_raised(avg_top_usage)
 
     # Weather sensors
 
@@ -2775,10 +2930,7 @@ class ElectricalUsage(ad.ADBase):
     def _refresh_heaters(self) -> None:
         """Remove orphan heater blocks and recompute the total wattage."""
 
-        heaters_to_remove = []
-
         active_names = {h.heater for h in self.heaters}
-        # A ClimateCommander climate may be added later (its app starts after this one)
         cc_apps = {cfg.get('app') for cfg in (self.args.get('climate_commander') or []) if isinstance(cfg, dict)}
 
         # While a climate_commander entry waits for its app, its entity is unknown: keep everything
@@ -2786,12 +2938,12 @@ class ElectricalUsage(ad.ADBase):
         cc_waiting = bool(getattr(self, '_cc_pending', None))
 
         for heater_name, heater_block in list(self._persistence.heater.items()):
-            if heater_name not in active_names and heater_block.cc_app not in cc_apps and not cc_waiting:
-                heaters_to_remove.append(heater_name)
-
-        if heaters_to_remove:
-            for key in heaters_to_remove:
-                del self._persistence.heater[key]
+            if heater_name in active_names or cc_waiting:
+                continue
+            # A climate of a listed ClimateCommander app that is not running yet may still come
+            if heater_block.cc_app in cc_apps and not self._cc_app_running(heater_block.cc_app):
+                continue
+            self._drop_heater_block(heater_name)
 
         self.totalWattAllHeaters = self._total_heater_watts()
 
@@ -2943,7 +3095,8 @@ class Notify_Mobiles:
 
 
     def send_notification(self, **kwargs) -> None:
-        """ Sends notification to recipients via Home Assistant notification.
+        """ Sends notification to recipients via Home Assistant notification, always at once: the keys that
+            need a notify app (also_if_not_home, deliver, critical, only_when_away, ...) are ignored.
         """
         message:str = kwargs['message']
         message_title:str = kwargs.get('message_title', 'Home Assistant')
